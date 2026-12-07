@@ -60,13 +60,16 @@ export async function chatComplete(messages: ChatMessage[], opts: ChatOptions = 
   // 实测 0.3 下同一份数据重复调用会给出不同建议（见 scripts/ab-prompt-compare.mjs）。
   const temperature = opts.temperature ?? 0
   const maxTokens = opts.maxTokens ?? 1200
-  // enable_thinking=false：关闭思考链。思考型模型（deepseek-flash 等）会先输出 reasoning_content，
-  // 且其长度不定、与 max_tokens 共用额度，长 prompt 下极易吃满导致 content 为空（finish_reason=length）
+  // 关闭思考链：DeepSeek 官方 API 用 thinking.type，第三方中转（如硅基流动）用 enable_thinking。
+  // 官方 API 默认 thinking=enabled，思维链与 max_tokens 共用额度，长 prompt 下 reasoning 吃满会导致
+  // content 为空（finish_reason=length）；且思考模式下 temperature 不生效。两个开关同时发：
+  // 官方会忽略未知的 enable_thinking，中转站会忽略未知的 thinking，两边都能落到非思考模式。
   const body = JSON.stringify({
     model: cfg.deepseek.model,
     messages,
     temperature,
     max_tokens: maxTokens,
+    thinking: { type: 'disabled' },
     enable_thinking: false
   })
 

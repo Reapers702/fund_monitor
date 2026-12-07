@@ -176,6 +176,7 @@ async function chat(system, user, attempt = 1) {
       ],
       temperature: TEMP,
       max_tokens: 2000,
+      thinking: { type: 'disabled' },
       enable_thinking: false
     })
   })

@@ -384,7 +384,7 @@ export async function klinesBySecid(
   if (push2Blocked()) {
     try {
       const r = await klinesFallbackTencent(secid, lmt)
-      console.warn(`[market] 日K ${who} ← ${SRC_EM_HIS} 熔断中，改走 ${SRC_TX_IFZQ} 成功(${r.rows.length}条)`)
+      console.warn(`[market] 日K ${who} ← ${SRC_EM_HIS} 熔断中，改走 ${SRC_TX_IFZQ} 成功(请求${lmt}条/返回${r.rows.length}条)`)
       return r
     } catch (e2) {
       console.error(`[market] 日K ${who} ← ${SRC_EM_HIS} 熔断中，改走 ${SRC_TX_IFZQ} 也失败: ${(e2 as Error).message}`)
@@ -421,7 +421,7 @@ export async function klinesBySecid(
     if (isConnError(msg)) blockPush2()
     try {
       const r = await klinesFallbackTencent(secid, lmt)
-      console.warn(`[market] 日K ${who} ← ${SRC_EM_HIS} 失败(${msg}) → ${SRC_TX_IFZQ} 成功(${r.rows.length}条)`)
+      console.warn(`[market] 日K ${who} ← ${SRC_EM_HIS} 失败(${msg}) → ${SRC_TX_IFZQ} 成功(请求${lmt}条/返回${r.rows.length}条)`)
       return r
     } catch (e2) {
       console.error(`[market] 日K ${who} ← ${SRC_EM_HIS} 失败(${msg}) → ${SRC_TX_IFZQ} 也失败: ${(e2 as Error).message}`)
@@ -431,7 +431,8 @@ export async function klinesBySecid(
 }
 
 /** 腾讯前复权日 K：web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh600519,day,,,N,qfq
- *  返回 data.{code}.qfqday = [[date,open,close,high,low,volume], ...]；指数无复权数据，取 data.{code}.day */
+ *  返回 data.{code}.qfqday = [[date,open,close,high,low,volume], ...]；指数无复权数据，取 data.{code}.day。
+ *  注意 N 是"往前覆盖的交易日区间"，接口固定返回 N+1 行（如 120 → 121），故日志里每个标的条数一致。 */
 async function klinesFallbackTencent(secid: string, lmt: number): Promise<{ name: string; rows: KlineRow[] }> {
   const mktCode = secidToMarketCode(secid)
   const code = secid.split('.')[1] ?? secid
