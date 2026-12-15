@@ -140,7 +140,10 @@ async function save(): Promise<void> {
       analyzer: {
         minutes: form.value.analyzerMinutes,
         rulesInLLM: form.value.rulesInLLM,
-        strategies: form.value.strategies.length > 0 ? form.value.strategies : ['rule']
+        // 必须拷贝成普通数组：form.value.strategies 是 Vue 响应式 Proxy，
+        // 直接传给 IPC 会触发结构化克隆失败（An object could not be cloned）
+        strategies:
+          form.value.strategies.length > 0 ? [...form.value.strategies] : ['rule']
       },
       alerts: {
         enabled: form.value.alertsEnabled,
