@@ -60,7 +60,7 @@ const form = ref({
   estimateMovePct: 3,
   estimateOffPct: 2,
   badNews: true,
-  takeProfitPct: 20,
+  takeProfitPct: 12,
   stopLossPct: 10,
   fetchChannel: 'node' as 'node' | 'browser' | 'auto',
   autoLaunch: false
@@ -319,7 +319,7 @@ async function runAlerts(): Promise<void> {
         </n-form>
         <n-alert type="info" :bordered="false" class="tip">
           阈值填 0 表示关闭该项。盘中只检查估值异动（净值/持仓在盘中仍是昨日数据，提前判断会误报）；净值异动、估值失真、止盈止损、负面新闻在盘后净值确认时检查。
-          同一只基金的同类提醒每天只推一次，避免盘中采样重复轰炸。止损阈值填 10 表示收益率 ≤ −10% 时提醒。
+          同一只基金的同类提醒每天只推一次，避免盘中采样重复轰炸。止盈/止损阈值同时用于 AI 建议的止盈线与止损线（例如止盈填 12 表示收益率 ≥ 12% 时 AI 应分批止盈，回撤 4 个百分点触发移动止盈；止损填 10 表示收益率 ≤ −10% 时提醒并建议减仓）。
         </n-alert>
       </n-card>
 

@@ -64,6 +64,110 @@ export function computePositionFromTrades(trades: TradeLike[]): {
   return { shares, avgCost: cost, realizedPnl }
 }
 
+// ---------- 持仓期收益轨迹（移动止盈/止损依据） ----------
+
+export interface HoldingPathTrade {
+  tradeType: 'buy' | 'sell'
+  shares: number
+  price: number
+  fee: number
+  tradeDate: string // ISO 或 YYYY-MM-DD
+}
+
+export interface HoldingPathNav {
+  date: string // YYYY-MM-DD
+  nav: number
+}
+
+/**
+ * 持仓期收益轨迹：按"逐日净值 + 当日已生效交易"回放，算出持有期间达到过的最高收益率
+ * 与当前相对最高点的回撤（百分点）。这是"移动止盈"的依据——只看当前收益率无法知道
+ * 曾经浮盈多少，模型也就无法判断"从高点回撤了多少"。
+ *
+ * 口径与 computePosition 一致：移动加权平均成本（买入费用计入成本，卖出不改变平均成本）。
+ * 只统计有持仓的交易日；无买入/无持仓/无净值返回 null。
+ */
+export interface HoldingPath {
+  /** 持有交易日数（首次买入日到最新净值日的净值点数） */
+  holdingDays: number
+  peakPnlPct: number | null
+  peakDate: string | null
+  currentPnlPct: number | null
+  /** 当前收益率较持仓期最高收益率的回撤（百分点，>= 0） */
+  drawdownFromPeakPct: number | null
+}
+
+function tradeLocalDate(s: string): string {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s
+  const d = new Date(s)
+  if (Number.isNaN(d.getTime())) return s.slice(0, 10)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+
+export function computeHoldingPath(
+  trades: HoldingPathTrade[],
+  nav: HoldingPathNav[]
+): HoldingPath | null {
+  const points = [...nav]
+    .filter((p) => Number.isFinite(p.nav) && p.nav > 0 && /^\d{4}-\d{2}-\d{2}$/.test(p.date))
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
+  if (points.length === 0) return null
+
+  const sortedTrades = [...trades]
+    .map((t) => ({ ...t, date: tradeLocalDate(t.tradeDate) }))
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
+  const firstBuy = sortedTrades.find((t) => t.tradeType === 'buy')
+  if (!firstBuy) return null
+
+  let shares = 0
+  let avgCost = 0
+  let idx = 0
+  let peakPnl: number | null = null
+  let peakDate: string | null = null
+  let currentPnl: number | null = null
+  let lastHoldingDate: string | null = null
+
+  for (const p of points) {
+    while (idx < sortedTrades.length && sortedTrades[idx].date <= p.date) {
+      const t = sortedTrades[idx++]
+      if (t.tradeType === 'buy') {
+        const newShares = shares + t.shares
+        avgCost = newShares > 0 ? (shares * avgCost + t.shares * t.price + t.fee) / newShares : 0
+        shares = newShares
+      } else {
+        shares = Math.max(0, shares - Math.min(t.shares, shares))
+        if (shares <= 0) avgCost = 0
+      }
+    }
+    if (shares > 0 && avgCost > 0) {
+      const pnl = (p.nav / avgCost - 1) * 100
+      currentPnl = pnl
+      lastHoldingDate = p.date
+      if (peakPnl === null || pnl > peakPnl) {
+        peakPnl = pnl
+        peakDate = p.date
+      }
+    }
+  }
+
+  // 最新净值日已无持仓（已清仓）→ 不产出轨迹（分析侧 position 也为空）
+  if (currentPnl === null || lastHoldingDate === null) return null
+  const latestDate = points[points.length - 1].date
+  if (lastHoldingDate !== latestDate) return null
+
+  const holdingDays = points.filter((p) => p.date >= firstBuy.date).length
+  const drawdown = peakPnl !== null ? Math.max(0, peakPnl - currentPnl) : null
+
+  return {
+    holdingDays,
+    peakPnlPct: peakPnl !== null ? round2(peakPnl) : null,
+    peakDate,
+    currentPnlPct: round2(currentPnl),
+    drawdownFromPeakPct: drawdown !== null ? round2(drawdown) : null
+  }
+}
+
 export async function listTrades(
   pool: Pool,
   userId: number,

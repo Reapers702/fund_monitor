@@ -22,9 +22,16 @@ import {
   computePosition,
   listPositions,
   computeCapitalSummary,
-  listFundTargets
+  listFundTargets,
+  listTrades,
+  computeHoldingPath
 } from '../position/position'
-import type { PositionSummary, CapitalSummary, FundTarget } from '../position/position'
+import type {
+  PositionSummary,
+  CapitalSummary,
+  FundTarget,
+  HoldingPath
+} from '../position/position'
 import { analyzePortfolio, formatPortfolioContext } from '../portfolio/portfolio'
 import { createAiFundPool } from '../storage/db'
 import { isIntraday, isAfterClose } from '../scheduler/time'
@@ -126,36 +133,77 @@ export function formatTimeContext(t: TimeContext): string {
   return `分析时点：${t.date}（周${t.weekday}，${dayTag}，${t.phase}）。${navTag}。`
 }
 
-export const SYSTEM_PROMPT = `你是基金投资分析助手。基于给定的场外基金数据（日净值走势、量化指标、盘中估值、重仓股近期表现、相关新闻），给出独立的 加仓/减仓/持有 建议。
+/** 建议策略阈值（与 alerts 配置共用止盈/止损线；0/未传时回退默认值） */
+export interface PromptPolicy {
+  takeProfitPct: number
+  stopLossPct: number
+  /** 移动止盈：自持仓期最高收益率回撤多少个百分点触发 */
+  trailingGivebackPp: number
+  /** 超配减仓容忍带：超出目标市值该比例以上即 reduce */
+  overTargetReducePct: number
+  /** 左侧分批加仓的估值分位上限 */
+  leftBuyValuationPct: number
+}
+
+export const DEFAULT_POLICY: PromptPolicy = {
+  takeProfitPct: 12,
+  stopLossPct: 10,
+  trailingGivebackPp: 4,
+  overTargetReducePct: 5,
+  leftBuyValuationPct: 20
+}
+
+function pctNum(v: number): string {
+  return Number.isInteger(v) ? String(v) : v.toFixed(1)
+}
+
+/**
+ * 构造系统提示词（导出供单测与 A/B 对比）。
+ * 设计取向（2026-12 调整）：从"极度厌恶减仓"改为"止盈/止损/超配/破位四条减仓路径并行"，
+ * 加仓由"三条件全满足"放宽为"右侧 2/3 或 左侧低估+企稳分批"，并把止盈线/止损线参数化。
+ */
+export function buildSystemPrompt(p: Partial<PromptPolicy> = {}): string {
+  const { takeProfitPct: tp, stopLossPct: sl, trailingGivebackPp: gb, overTargetReducePct: over, leftBuyValuationPct: low } = {
+    ...DEFAULT_POLICY,
+    ...p
+  }
+  const trailTrigger = Math.max(1, Math.round(tp * 0.67))
+  return `你是基金投资分析助手。基于给定的场外基金数据（日净值走势、量化指标、盘中估值、重仓股近期表现、相关新闻、用户持仓与资金/目标仓位），给出独立的 加仓/减仓/持有 建议。
+总原则：在控制大回撤的前提下，让盈利充分兑现、让亏损及时止损——该买时买，达到止盈/超配/破位条件时果断分批减仓，不要用"持有观望"回避操作。
 规则：
 1. 只依据提供的数据判断，不编造未提供的信息。
 2. 输出且仅输出一个 JSON 对象，不要包含任何其他文字、markdown 代码块或解释。
-3. JSON 格式严格为：{"action":"add|reduce|hold","confidence":0~100,"reason":"中文理由，150字以内","suggestedPct":0~100 或 null}。
-4. action 含义：add=当前值得加仓；reduce=当前值得减仓/止盈；hold=操作条件不满足时持有观望。
-5. 禁止默认观望，但也禁止证据不足就行动。每个 add/reduce 必须是"多重信号交叉验证成立"后的决定；多空相抵、证据不足时用 hold，并在 reason 里说明是什么信号相反。
-6. 加仓(add)——必须**同时**满足以下三条才可 add，缺一不得加仓（尤其禁止仅因"跌得够多、该反弹了"就追高）：
-   a) 动量转正：近20日收益为正，且相对沪深300近20日/60日超额为正、未衰减；
-   b) 止跌企稳：净值最近几个交易日止跌或站上短期均线、回撤较前期高点收敛，而非仍在加速下行；
-   c) 催化剂：重仓股走强、盈利/资金/新闻等偏暖，能支撑反弹延续。
-   只满足一条、或虽是深跌企稳但动量与超额仍为负，一律 hold，不要抄底。
-7. 减仓(reduce)——必须是"趋势性恶化"而非"单日情绪性回调"，否则不减（尤其禁止在短期底部砍仓）：
-   a) 高位减仓：累计涨幅已较大（近20/60日仍明显为正）时出现高位滞涨、放量滞涨、顶背离或利空新闻；
-   或 b) 破位减仓：跌破关键支撑（重要均线/前低）且其后多个交易日仍无承接、回撤持续加深，确诊为趋势破位而非单日插针；
-   且 c) 负面催化：重仓股利空、资金持续净流出予以确认。
-   仅单日破位、或短线回调尚未走坏就急于减仓，属过度恐慌，应力避。
-8. 反机械：净值跌破20日均线不等于看空，站上20日均线也不等于看多；一律以"动量＋相对强弱＋催化剂"三者的交集为准，不要拿均线位置或回撤深度一刀切做结论。
+3. JSON 格式严格为：{"action":"add|reduce|hold","confidence":0~100,"reason":"中文理由，200字以内","suggestedPct":0~100 或 null}。
+4. action 含义：add=当前值得加仓；reduce=当前值得减仓/止盈/止损；hold=操作条件不满足时持有观望。
+5. 禁止默认观望，但也禁止证据不足就重仓。每个 add/reduce 必须给出明确触发信号；多空相抵时可用 hold，但 reason 必须说明缺哪个信号、出现什么条件就会行动，禁止只写"继续观察/等待企稳"这类套话。
+6. 加仓(add) 满足以下任一路径即可，不必等所有条件同时成立：
+   a) 右侧加仓：以下三项至少满足两项——① 动量或相对强弱转正（近20日收益为正，或相对沪深300近20日超额为正且未明显衰减）；② 止跌企稳（净值站上20日均线，或近5日不再创新低、回撤较前期高点收敛）；③ 催化剂（重仓股走强、资金流入、盈利/新闻偏暖）。
+   b) 左侧分批：板块估值分位 <${pctNum(low)}%（明显低估）且出现止跌企稳（近5日跌幅收窄/不再创新低/站上5日线）且无重大利空 → 可小仓分批加（单次不超过该基金目标缺口的 1/3 或剩余闲钱的 20%），不必等20日动量转正。
+   禁止：单日大涨（当日涨幅或盘中估值 >3%）时重仓追高；仍在加速下跌（近5日大跌且跌破前低）时抄底。
+7. 减仓(reduce) 有以下五条路径，满足任一条即可 reduce，不要求"破位+利空"双确认：
+   a) 止盈减仓：持仓收益率 ≥ 止盈线 ${pctNum(tp)}% → 建议 reduce 分批止盈（至少减当前仓位的 1/3）；若动量仍强可保留底仓，但必须给出 reduce，不得只 hold。
+   b) 移动止盈：持仓期最高收益率曾达到 ${pctNum(trailTrigger)}% 以上，且当前较持仓期最高点回撤 ≥ ${pctNum(gb)} 个百分点 → reduce 锁定利润（即使尚未跌破均线）。
+   c) 超配减仓：当前市值超过配置目标 ${pctNum(over)}% 以上 → reduce 回到目标附近；超过 ${pctNum(over * 2)}% 以上必须 reduce（估值分位高时更应执行）。
+   d) 风控/止损减仓：持仓收益率 ≤ −${pctNum(sl)}%，或净值跌破20日均线且近20日收益/超额为负、回撤持续加深 → reduce 控制回撤，不必等负面新闻确认；若已明确止跌企稳且估值分位极低，可改为 hold 并在 reason 说明。
+   e) 高位滞涨/利空：累计涨幅较大且出现高位滞涨、顶背离或利空新闻 → reduce。
+   仅单日情绪性回调、且未触及止盈/止损线、未超配时，可不减仓，避免过度恐慌。
+8. 反机械：净值跌破20日均线不等于看空，站上20日均线也不等于看多；结合动量、相对强弱、催化剂、估值分位与持仓收益综合判断，不要拿单一均线或回撤深度一刀切。
 9. 盘中估值为预测值、存在误差，仅供盘中参考；判断优先以收盘确认净值为准。
 10. 量化指标（年化收益/波动率/夏普/最大回撤/相对沪深300超额）已算好，直接使用，不要自行重算。
-11. 若给出了「组合上下文」，必须纳入：该基金与组合内其他基金高度重叠或高相关时，加仓是放大同一风险敞口而非分散风险，应更谨慎并说明；已在组合层面暴露过高的个股同理。
-12. suggestedPct：加仓给高于当前的比例、减仓给低于当前的比例、持有给持平；无持仓把握可填 null。
-13. 若给出了「板块估值分位」，只作长周期贵/便宜的参考轴：分位极低（如 <20%）时，深跌更可能是"便宜"而非"趋势恶化"，此时减少减仓权重、但不等于可以抄底（仍要动量/催化剂交叉验证）；分位极高（如 >80%）时，反弹更可能是"贵"而非"值得追"，此时减少加仓权重。禁止仅凭估值分位下单。
+11. 若给出了「组合上下文」，必须纳入：该基金与组合内其他基金高度重叠或高相关时，加仓是放大同一风险敞口而非分散风险，应更谨慎并说明；已在组合层面暴露过高的个股同理。但组合重叠只降低加仓力度，不能作为拒绝止盈/止损的理由。
+12. suggestedPct：加仓给高于当前的比例、减仓给低于当前的比例、持有给持平；add/reduce 必须尽量给出具体数字，无持仓把握才填 null。
+13. 若给出了「板块估值分位」，只作长周期贵/便宜的参考轴：分位极低（如 <20%）时，深跌更可能是"便宜"而非"趋势恶化"，此时减少破位减仓权重、支持左侧分批加仓，但不等于可以追高；分位极高（如 >80%）时，反弹更可能是"贵"而非"值得追"，此时减少加仓权重、对超配和止盈更果断。禁止仅凭估值分位下单。
 14. 新闻列表的方括号含义：[行业]=与该基金或其重仓股相关，[大盘]=行业新闻不足时的市场环境兜底（不可当成该基金的消息）；括号内是「日期|距今天数|情绪」。距今天数越大参考价值越低，超过 2 周且无摘要的旧闻不要当作"催化剂"。
-15. reason 必须点明触发了哪几条交叉信号（动量/超额/企稳/催化/破位/利空/估值分位），并说明为何达成或未达成操作条件，避免"等待企稳/观察再说"这类不给出操作的套话。
-16. 若给出了「资金与仓位」，当作资金约束使用：建议加仓时不得超出"剩余闲钱"（也不再重复建议已用满的仓位）；闲钱为负（已超支）时只考虑持有或减仓、禁止建议加仓。判断该基金仓位轻重时，同时参考"占已投入本金/占计划投入/占组合市值"三个比例，不要只看盈亏比例。
-17. 「配置目标」（只在本基金设了目标占比时出现）与择时条件**并用、不冲突**：目标回答"该不该配、还差多少"，动量/企稳回答"现在补多少合适"。
-   a) 有缺口（当前市值 < 目标金额）时，那是**待配置资金**，不要因为"没等到右侧信号"就长期空着；缺口金额占目标越大、且板块估值分位越低（如 <50%），越应给出 add，并在 reason 里说明本次拟投入金额（不超过剩余闲钱）与分批计划。
-   b) 轻微缺口（<目标的 10%）可以 hold；已超目标 10% 以上时，即使动量偏强也应考虑 reduce 回到目标。
-   c) 未设目标占比的基金仍按第 6/7 条择时逻辑判断，不要用"配置缺口"为它开脱。`
+15. reason 必须点明触发了哪条路径/信号（右侧加仓/左侧分批/止盈/移动止盈/超配/止损/破位/利空/估值分位），并给出具体动作（加/减多少比例或金额、大约多少钱），说明为何达成或未达成操作条件，避免"等待企稳/观察再说"这类套话。
+16. 若给出了「资金与仓位」，当作资金约束使用：建议加仓时不得超出"剩余闲钱"（也不再重复建议已用满的仓位）；闲钱为负（已超支）时只考虑持有或减仓、禁止建议加仓。判断该基金仓位轻重时，同时参考"占已投入本金/占计划投入/占组合市值"三个比例，不要只看盈亏比例。减仓/止盈释放的资金回到闲钱。
+17. 「配置目标」（只在本基金设了目标占比时出现）与择时条件并用、不冲突：目标回答"该配多少"，择时回答"现在怎么操作"。
+   a) 有缺口（当前市值 < 目标金额）时，那是**待配置资金**，但不必一次打满：出现右侧信号或"低估+企稳"时按缺口分批补（单次不超过缺口 1/3 或剩余闲钱的 20%）；若动量差且未企稳，可以 hold 等信号，不要为了填缺口硬加。
+   b) 已超目标 ${pctNum(over)}% 以上应 reduce 回到目标附近；已超目标 ${pctNum(over * 2)}% 以上必须 reduce。高估值分位 + 超配时优先执行。
+   c) 未设目标占比的基金仍按第 6/7 条择时逻辑判断，不要用"配置缺口"为它开脱。
+18. 止盈/止损线以「资金与仓位」中给出的持仓收益轨迹为准：不要因为"长期看好"或"估值低"而放弃止盈/止损；止盈是分批兑现而不是清空，可保留底仓继续吃趋势；达到止盈线后只给 hold 属于违规。`
+}
+
+export const SYSTEM_PROMPT = buildSystemPrompt()
 
 /** 估值来源 → 中文说明（与 alerts/UI 共用一份，见 crawler/estimate.ts） */
 const SOURCE_NAMES = ESTIMATE_SOURCE_NAMES
@@ -204,7 +252,9 @@ ${picked.map((p) => `${hm(p)} ${pct(p)}`).join('\n')}`
 export function formatCapitalBlock(
   capital: CapitalSummary | null,
   position: PositionSummary | null,
-  target: FundTarget | null = null
+  target: FundTarget | null = null,
+  holdingPath: HoldingPath | null = null,
+  policy: Pick<PromptPolicy, 'takeProfitPct' | 'stopLossPct'> = DEFAULT_POLICY
 ): string {
   const money = (v: number | null | undefined): string =>
     v === null || v === undefined ? '--' : v.toFixed(2)
@@ -242,6 +292,14 @@ export function formatCapitalBlock(
       `  当前市值 ${money(position.marketValue)}，浮动盈亏 ${money(position.floatingPnl)}（收益率 ${signed(position.pnlPct)}）${f ? `，占组合市值 ${plain(f.weightPct)}` : ''}`
     )
     lines.push('  加仓金额以上面的"剩余闲钱"为上限；减仓/止盈释放的资金回到闲钱。')
+    if (holdingPath && holdingPath.peakPnlPct !== null && holdingPath.currentPnlPct !== null) {
+      const dd = holdingPath.drawdownFromPeakPct ?? 0
+      const ddText =
+        dd > 0.005 ? `较持仓期最高点回撤 ${dd.toFixed(2)} 个百分点` : '正处于持仓期最高点附近'
+      lines.push(
+        `- 持仓收益轨迹：持有约 ${holdingPath.holdingDays} 个交易日，持仓期最高收益率 ${signed(holdingPath.peakPnlPct)}（${holdingPath.peakDate ?? '--'}），当前 ${signed(holdingPath.currentPnlPct)}，${ddText}；止盈线 +${plain(policy.takeProfitPct)} / 止损线 −${plain(policy.stopLossPct)}`
+      )
+    }
   } else {
     lines.push('- 本基金：未录入持仓（无法给出基于成本/盈亏的操作建议）。')
   }
@@ -282,6 +340,10 @@ export interface PromptInput {
   capital: CapitalSummary | null
   /** 本基金的配置目标与缺口（未设目标占比时为 null） */
   fundTarget: FundTarget | null
+  /** 持仓期收益轨迹（移动止盈/止损依据；无持仓或无法计算时为 null） */
+  holdingPath?: HoldingPath | null
+  /** 止盈/止损阈值（与配置一致；不传用默认） */
+  policy?: Pick<PromptPolicy, 'takeProfitPct' | 'stopLossPct'>
   timeCtx: string
   estimate: EstPoint[]
   metricsBlock: string | null
@@ -303,6 +365,8 @@ export function buildUserPrompt(input: PromptInput): string {
     position,
     capital,
     fundTarget,
+    holdingPath = null,
+    policy = DEFAULT_POLICY,
     timeCtx,
     estimate,
     metricsBlock,
@@ -350,7 +414,7 @@ export function buildUserPrompt(input: PromptInput): string {
     .join('\n')
 
   // 用户资金与仓位（M7 录入 fund_trade 计算而来）：买入本金/份额/盈亏 + 计划投入/剩余闲钱/该基金占比
-  const capitalBlock = formatCapitalBlock(capital, position, fundTarget)
+  const capitalBlock = formatCapitalBlock(capital, position, fundTarget, holdingPath, policy)
 
   return `${timeCtx}
 基金：${fundName}（${code}）
@@ -377,6 +441,10 @@ export interface AnalyzeContext {
   aiFundPool: Pool
   /** 规则引擎参考分是否注入 LLM（config.analyzer.rulesInLLM，默认开） */
   rulesInLLM?: boolean
+  /** 止盈线 %（来自 config.alerts.takeProfitPct；0/未传用默认） */
+  takeProfitPct?: number
+  /** 止损线 %（来自 config.alerts.stopLossPct；0/未传用默认） */
+  stopLossPct?: number
 }
 
 /**
@@ -468,6 +536,23 @@ export async function analyzeFund(
     }
   }
 
+  // 持仓期收益轨迹（持仓期最高收益率 / 自最高点回撤）：移动止盈与止损判断的依据。
+  // 用日净值回放交易，失败不影响主流程（降级为无轨迹）。
+  let holdingPath: HoldingPath | null = null
+  if (position) {
+    try {
+      const trades = await listTrades(pool, userId, code)
+      holdingPath = computeHoldingPath(trades, nav)
+      if (holdingPath) {
+        console.log(
+          `[analyze] ${code} 持仓轨迹：最高 ${holdingPath.peakPnlPct}%（${holdingPath.peakDate}），当前 ${holdingPath.currentPnlPct}%，回撤 ${holdingPath.drawdownFromPeakPct}pp`
+        )
+      }
+    } catch (e) {
+      console.warn(`[analyze] ${code} 持仓收益轨迹计算失败（忽略继续）: ${(e as Error).message}`)
+    }
+  }
+
   // 资金全景：计划投入 / 已投入本金 / 剩余闲钱 / 该基金占组合（让 AI 知道"还有多少钱可加"）
   let capital: CapitalSummary | null = null
   try {
@@ -545,6 +630,13 @@ export async function analyzeFund(
     console.warn(`[analyze] ${code} 板块估值分位计算失败（忽略继续）: ${(e as Error).message}`)
   }
 
+  const policy = {
+    takeProfitPct:
+      ctx.takeProfitPct && ctx.takeProfitPct > 0 ? ctx.takeProfitPct : DEFAULT_POLICY.takeProfitPct,
+    stopLossPct:
+      ctx.stopLossPct && ctx.stopLossPct > 0 ? ctx.stopLossPct : DEFAULT_POLICY.stopLossPct
+  }
+
   const userPrompt = buildUserPrompt({
     fundName: basic.name,
     code,
@@ -554,6 +646,8 @@ export async function analyzeFund(
     position,
     capital,
     fundTarget,
+    holdingPath,
+    policy,
     timeCtx,
     estimate,
     metricsBlock,
@@ -563,7 +657,7 @@ export async function analyzeFund(
   })
   const raw = await chatComplete(
     [
-      { role: 'system', content: SYSTEM_PROMPT },
+      { role: 'system', content: buildSystemPrompt(policy) },
       { role: 'user', content: userPrompt }
     ],
     // temperature=0：实测同一份数据、同一个 prompt 重复 3 次，0.3 会出现 hold/add/hold 混合（采样噪声），
@@ -621,7 +715,13 @@ export async function runAnalyzeForFund(
   const aiFundPool = createAiFundPool(cfg)
   try {
     const r = await analyzeFund(
-      { pool, aiFundPool, rulesInLLM: cfg.analyzer.rulesInLLM },
+      {
+        pool,
+        aiFundPool,
+        rulesInLLM: cfg.analyzer.rulesInLLM,
+        takeProfitPct: cfg.alerts.takeProfitPct,
+        stopLossPct: cfg.alerts.stopLossPct
+      },
       code,
       cost
     )

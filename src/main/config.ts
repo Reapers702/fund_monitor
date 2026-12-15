@@ -32,7 +32,7 @@ export interface AppConfig {
     estimateMovePct: number // 盘中估值涨跌绝对值阈值
     estimateOffPct: number // 估值与实际净值偏离阈值（估值失真预警）
     badNews: boolean // 重仓股负面新闻提醒
-    takeProfitPct: number // 持仓收益率 ≥ 该值 → 止盈
+    takeProfitPct: number // 持仓收益率 ≥ 该值 → 止盈提醒，同时作为 AI 止盈线（默认 12%）
     stopLossPct: number // 持仓收益率 ≤ −该值 → 止损
   }
   fetch: { channel: 'node' | 'browser' | 'auto' }
@@ -57,7 +57,7 @@ const DEFAULTS: AppConfig = {
     estimateMovePct: 3,
     estimateOffPct: 2,
     badNews: true,
-    takeProfitPct: 20,
+    takeProfitPct: 12,
     stopLossPct: 10
   },
   fetch: { channel: 'node' },

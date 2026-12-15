@@ -2,10 +2,10 @@
 // 目的：把"数据确实进了提示词"这件事钉住——指标块、持仓、新闻、时点上下文、估值块
 // 分别在且只在该出现的时候出现（此前这几处只有代码走查，没有测试兜底）。
 import { describe, it, expect } from 'vitest'
-import { buildUserPrompt, SYSTEM_PROMPT } from '../src/main/analyzer/analyze'
+import { buildUserPrompt, buildSystemPrompt, SYSTEM_PROMPT } from '../src/main/analyzer/analyze'
 import type { NavPoint, HoldingWithStock } from '../src/main/storage/queries'
 import type { EstPoint } from '../src/main/storage/queries'
-import type { PositionSummary, CapitalSummary, FundTarget } from '../src/main/position/position'
+import type { PositionSummary, CapitalSummary, FundTarget, HoldingPath } from '../src/main/position/position'
 
 const nav: NavPoint[] = [
   { date: '2026-08-12', nav: 1.5, changePct: 0.5 },
@@ -108,6 +108,15 @@ const fundTarget: FundTarget = {
   gapAmount: 8520
 }
 
+/** 持仓期收益轨迹 fixture：最高 +15.07%（12-10），当前 +12.90%，回撤 2.17pp */
+const holdingPath: HoldingPath = {
+  holdingDays: 35,
+  peakPnlPct: 15.07,
+  peakDate: '2026-12-10',
+  currentPnlPct: 12.9,
+  drawdownFromPeakPct: 2.17
+}
+
 /** 当日盘中估值采样（时间落在今天，才会被 formatEstimateBlock 收录） */
 function todayEstimate(): EstPoint[] {
   const d = new Date()
@@ -128,6 +137,7 @@ function build(
     position?: PositionSummary | null
     capital?: CapitalSummary | null
     fundTarget?: FundTarget | null
+    holdingPath?: HoldingPath | null
   } = {}
 ): string {
   return buildUserPrompt({
@@ -139,6 +149,7 @@ function build(
     position: opts.position === undefined ? position : opts.position,
     capital: opts.capital === undefined ? capital : opts.capital,
     fundTarget: opts.fundTarget === undefined ? fundTarget : opts.fundTarget,
+    holdingPath: opts.holdingPath === undefined ? holdingPath : opts.holdingPath,
     timeCtx: '分析时点：2026-08-19（周三，交易日，盘后）。最新净值截至 2026-08-18。',
     estimate: opts.estimate ?? todayEstimate(),
     metricsBlock:
@@ -170,7 +181,8 @@ describe('buildUserPrompt（提示词组装）', () => {
     expect(p).toContain('分析时点：2026-08-19')
     expect(p).toContain('净值样本数：3 条')
     expect(p).toContain('最新净值：1.4800（2026-08-14）')
-    expect(p).toContain('最新重仓股（报告期 2026-06-30）')
+    // 报告期超过 6 个月会带"数据已过期"提示（依赖运行日期），此处只校验块标题
+    expect(p).toMatch(/最新重仓股（报告期 2026-06-30/)
     expect(p).toContain('1. 中际旭创 权重5.59% 近10日7.76%')
     expect(p).toContain('相关新闻（最多 8 条')
     expect(p).toContain('光模块需求旺盛')
@@ -356,5 +368,37 @@ describe('buildUserPrompt（提示词组装）', () => {
   it('SYSTEM_PROMPT 约束了 JSON 格式并要求直接用算好的指标', () => {
     expect(SYSTEM_PROMPT).toContain('{"action":"add|reduce|hold","confidence":0~100,"reason"')
     expect(SYSTEM_PROMPT).toContain('不要自行重算')
+  })
+
+  it('持仓收益轨迹块进入提示词（最高收益率/回撤/止盈止损线）', () => {
+    const p = build({ holdingPath })
+    expect(p).toContain('持仓收益轨迹')
+    expect(p).toContain('持有约 35 个交易日')
+    expect(p).toContain('持仓期最高收益率 +15.07%（2026-12-10）')
+    expect(p).toContain('当前 +12.90%')
+    expect(p).toContain('较持仓期最高点回撤 2.17 个百分点')
+    expect(p).toContain('止盈线 +12.00% / 止损线 −10.00%')
+  })
+
+  it('无持仓轨迹时不出现轨迹行（数据缺失不误导模型）', () => {
+    const p = build({ holdingPath: null })
+    expect(p).not.toContain('持仓收益轨迹')
+  })
+
+  it('SYSTEM_PROMPT 含止盈/移动止盈/超配/止损四条减仓路径（不再要求破位+利空双确认）', () => {
+    expect(SYSTEM_PROMPT).toContain('止盈减仓')
+    expect(SYSTEM_PROMPT).toContain('移动止盈')
+    expect(SYSTEM_PROMPT).toContain('超配减仓')
+    expect(SYSTEM_PROMPT).toContain('止损减仓')
+    expect(SYSTEM_PROMPT).toContain('不要求"破位+利空"双确认')
+    expect(SYSTEM_PROMPT).toContain('持仓期最高收益率')
+    expect(SYSTEM_PROMPT).toContain('左侧分批')
+  })
+
+  it('buildSystemPrompt 支持自定义止盈/止损阈值', () => {
+    const p = buildSystemPrompt({ takeProfitPct: 15, stopLossPct: 8 })
+    expect(p).toContain('止盈线 15%')
+    expect(p).toContain('−8%')
+    expect(p).not.toContain('止盈线 12%')
   })
 })

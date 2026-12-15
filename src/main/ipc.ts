@@ -246,7 +246,13 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
       await ensureSchema(pool)
       const uid = getCurrentUserId()
       const r = await analyzeFund(
-        { pool, aiFundPool, rulesInLLM: cfg.analyzer.rulesInLLM },
+        {
+          pool,
+          aiFundPool,
+          rulesInLLM: cfg.analyzer.rulesInLLM,
+          takeProfitPct: cfg.alerts.takeProfitPct,
+          stopLossPct: cfg.alerts.stopLossPct
+        },
         code,
         null,
         uid
