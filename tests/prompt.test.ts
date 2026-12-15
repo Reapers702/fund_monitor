@@ -2,7 +2,8 @@
 // 目的：把"数据确实进了提示词"这件事钉住——指标块、持仓、新闻、时点上下文、估值块
 // 分别在且只在该出现的时候出现（此前这几处只有代码走查，没有测试兜底）。
 import { describe, it, expect } from 'vitest'
-import { buildUserPrompt, buildSystemPrompt, SYSTEM_PROMPT } from '../src/main/analyzer/analyze'
+import { buildUserPrompt } from '../src/main/analyzer/analyze'
+import { buildRuleSystemPrompt, RULE_SYSTEM_PROMPT } from '../src/main/analyzer/strategies/rule'
 import type { NavPoint, HoldingWithStock } from '../src/main/storage/queries'
 import type { EstPoint } from '../src/main/storage/queries'
 import type { PositionSummary, CapitalSummary, FundTarget, HoldingPath } from '../src/main/position/position'
@@ -138,6 +139,7 @@ function build(
     capital?: CapitalSummary | null
     fundTarget?: FundTarget | null
     holdingPath?: HoldingPath | null
+    policy?: { takeProfitPct: number; stopLossPct: number } | null
   } = {}
 ): string {
   return buildUserPrompt({
@@ -150,6 +152,7 @@ function build(
     capital: opts.capital === undefined ? capital : opts.capital,
     fundTarget: opts.fundTarget === undefined ? fundTarget : opts.fundTarget,
     holdingPath: opts.holdingPath === undefined ? holdingPath : opts.holdingPath,
+    policy: opts.policy === undefined ? { takeProfitPct: 12, stopLossPct: 10 } : opts.policy,
     timeCtx: '分析时点：2026-08-19（周三，交易日，盘后）。最新净值截至 2026-08-18。',
     estimate: opts.estimate ?? todayEstimate(),
     metricsBlock:
@@ -240,14 +243,14 @@ describe('buildUserPrompt（提示词组装）', () => {
     expect(p).not.toContain('区间涨跌：')
   })
 
-  it('SYSTEM_PROMPT 允许估值分位参与判断但禁止单独成为依据', () => {
-    expect(SYSTEM_PROMPT).toContain('板块估值分位')
-    expect(SYSTEM_PROMPT).toContain('禁止仅凭估值分位下单')
+  it('RULE_SYSTEM_PROMPT 允许估值分位参与判断但禁止单独成为依据', () => {
+    expect(RULE_SYSTEM_PROMPT).toContain('板块估值分位')
+    expect(RULE_SYSTEM_PROMPT).toContain('禁止仅凭估值分位下单')
   })
 
-  it('SYSTEM_PROMPT 说明新闻的行业/大盘归属与时效含义', () => {
-    expect(SYSTEM_PROMPT).toContain('[行业]=与该基金或其重仓股相关')
-    expect(SYSTEM_PROMPT).toContain('距今天数越大参考价值越低')
+  it('RULE_SYSTEM_PROMPT 说明新闻的行业/大盘归属与时效含义', () => {
+    expect(RULE_SYSTEM_PROMPT).toContain('[行业]=与该基金或其重仓股相关')
+    expect(RULE_SYSTEM_PROMPT).toContain('距今天数越大参考价值越低')
   })
 
   it('大盘兜底新闻被标为 [大盘]，不会被误读成该基金的消息', () => {
@@ -280,9 +283,9 @@ describe('buildUserPrompt（提示词组装）', () => {
     expect(p).not.toContain('[行业][')
   })
 
-  it('SYSTEM_PROMPT 要求把组合重叠纳入判断', () => {
-    expect(SYSTEM_PROMPT).toContain('组合上下文')
-    expect(SYSTEM_PROMPT).toContain('放大同一风险敞口')
+  it('RULE_SYSTEM_PROMPT 要求把组合重叠纳入判断', () => {
+    expect(RULE_SYSTEM_PROMPT).toContain('组合上下文')
+    expect(RULE_SYSTEM_PROMPT).toContain('放大同一风险敞口')
   })
 
   it('无持仓时给出提示而非空白（AI 需知道是否未录入持仓）', () => {
@@ -331,9 +334,9 @@ describe('buildUserPrompt（提示词组装）', () => {
     expect(p).toContain('-10000.00')
   })
 
-  it('SYSTEM_PROMPT 把资金与仓位当资金约束（不得超出闲钱）', () => {
-    expect(SYSTEM_PROMPT).toContain('剩余闲钱')
-    expect(SYSTEM_PROMPT).toContain('已超支）时只考虑持有或减仓')
+  it('RULE_SYSTEM_PROMPT 把资金与仓位当资金约束（不得超出闲钱）', () => {
+    expect(RULE_SYSTEM_PROMPT).toContain('剩余闲钱')
+    expect(RULE_SYSTEM_PROMPT).toContain('已超支）时只考虑持有或减仓')
   })
 
   it('配置目标块进入提示词（目标金额 + 距目标缺口）', () => {
@@ -359,15 +362,15 @@ describe('buildUserPrompt（提示词组装）', () => {
     expect(p).not.toContain('**配置目标**')
   })
 
-  it('SYSTEM_PROMPT 写明「配置目标」与择时并用（缺口是待配置资金）', () => {
-    expect(SYSTEM_PROMPT).toContain('配置目标')
-    expect(SYSTEM_PROMPT).toContain('待配置资金')
-    expect(SYSTEM_PROMPT).toContain('不要用"配置缺口"为它开脱')
+  it('RULE_SYSTEM_PROMPT 写明「配置目标」与择时并用（缺口是待配置资金）', () => {
+    expect(RULE_SYSTEM_PROMPT).toContain('配置目标')
+    expect(RULE_SYSTEM_PROMPT).toContain('待配置资金')
+    expect(RULE_SYSTEM_PROMPT).toContain('不要用"配置缺口"为它开脱')
   })
 
-  it('SYSTEM_PROMPT 约束了 JSON 格式并要求直接用算好的指标', () => {
-    expect(SYSTEM_PROMPT).toContain('{"action":"add|reduce|hold","confidence":0~100,"reason"')
-    expect(SYSTEM_PROMPT).toContain('不要自行重算')
+  it('RULE_SYSTEM_PROMPT 约束了 JSON 格式并要求直接用算好的指标', () => {
+    expect(RULE_SYSTEM_PROMPT).toContain('{"action":"add|reduce|hold","confidence":0~100,"reason"')
+    expect(RULE_SYSTEM_PROMPT).toContain('不要自行重算')
   })
 
   it('持仓收益轨迹块进入提示词（最高收益率/回撤/止盈止损线）', () => {
@@ -385,18 +388,25 @@ describe('buildUserPrompt（提示词组装）', () => {
     expect(p).not.toContain('持仓收益轨迹')
   })
 
-  it('SYSTEM_PROMPT 含止盈/移动止盈/超配/止损四条减仓路径（不再要求破位+利空双确认）', () => {
-    expect(SYSTEM_PROMPT).toContain('止盈减仓')
-    expect(SYSTEM_PROMPT).toContain('移动止盈')
-    expect(SYSTEM_PROMPT).toContain('超配减仓')
-    expect(SYSTEM_PROMPT).toContain('止损减仓')
-    expect(SYSTEM_PROMPT).toContain('不要求"破位+利空"双确认')
-    expect(SYSTEM_PROMPT).toContain('持仓期最高收益率')
-    expect(SYSTEM_PROMPT).toContain('左侧分批')
+  it('policy 为 null 时不输出规则止盈/止损阈值（自主策略隔离规则阈值）', () => {
+    const p = build({ holdingPath, policy: null })
+    expect(p).toContain('持仓收益轨迹')
+    expect(p).not.toContain('止盈线')
+    expect(p).not.toContain('止损线')
   })
 
-  it('buildSystemPrompt 支持自定义止盈/止损阈值', () => {
-    const p = buildSystemPrompt({ takeProfitPct: 15, stopLossPct: 8 })
+  it('RULE_SYSTEM_PROMPT 含止盈/移动止盈/超配/止损四条减仓路径（不再要求破位+利空双确认）', () => {
+    expect(RULE_SYSTEM_PROMPT).toContain('止盈减仓')
+    expect(RULE_SYSTEM_PROMPT).toContain('移动止盈')
+    expect(RULE_SYSTEM_PROMPT).toContain('超配减仓')
+    expect(RULE_SYSTEM_PROMPT).toContain('止损减仓')
+    expect(RULE_SYSTEM_PROMPT).toContain('不要求"破位+利空"双确认')
+    expect(RULE_SYSTEM_PROMPT).toContain('持仓期最高收益率')
+    expect(RULE_SYSTEM_PROMPT).toContain('左侧分批')
+  })
+
+  it('buildRuleSystemPrompt 支持自定义止盈/止损阈值', () => {
+    const p = buildRuleSystemPrompt({ takeProfitPct: 15, stopLossPct: 8 })
     expect(p).toContain('止盈线 15%')
     expect(p).toContain('−8%')
     expect(p).not.toContain('止盈线 12%')

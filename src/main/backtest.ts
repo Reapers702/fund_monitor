@@ -1,7 +1,7 @@
 // 推荐可信度回溯测试（一次性的评估工具，不作为运行时调度的一部分）
 //
 // 目标：评估"系统 AI 推荐对后续走势的方向判断靠不靠谱"。
-// 方法：复用生产 analyzer 完全相同的 prompt 组装链（SYSTEM_PROMPT / buildUserPrompt /
+// 方法：复用生产 analyzer 完全相同的 prompt 组装链（规则策略 RULE_SYSTEM_PROMPT / buildUserPrompt /
 //       buildTimeContext / parseAdvice / chatComplete），只是把取数换成"截至采样日 T 收盘"
 //       （asof）的截断数据——即站在当时 15:35 盘后分析的视角，绝不给 T 之后的信息（无前视偏差）。
 // 用 DeepSeek 对过去若干个交易日各给出建议，对比 T+1 / T+5 的真实净值涨跌与相对沪深300超额。
@@ -14,8 +14,8 @@
 import type { Pool } from 'pg'
 import { computeFundMetrics, computeRelativeStrength, formatMetricsBlock } from './analyzer/metrics'
 import type { NavLike } from './analyzer/metrics'
+import { RULE_SYSTEM_PROMPT } from './analyzer/strategies/rule'
 import {
-  SYSTEM_PROMPT,
   buildUserPrompt,
   buildTimeContext,
   formatTimeContext
@@ -294,7 +294,7 @@ async function decide(
 
   const raw = await chatComplete(
     [
-      { role: 'system', content: SYSTEM_PROMPT },
+      { role: 'system', content: RULE_SYSTEM_PROMPT },
       { role: 'user', content: userPrompt }
     ],
     { temperature: 0, maxTokens: 2000 } // 与 analyze 口径一致：回测尤其不能有采样噪声，否则命中率统计被抖动稀释

@@ -34,3 +34,19 @@ export function notifyAdvice(fundName: string, code: string, action: string, con
     body: `置信度 ${confidence}%。${reason}`
   })
 }
+
+export interface AdviceNotifyItem {
+  strategyName: string
+  action: string
+  confidence: number
+  reason: string
+}
+
+/** 多策略建议合并为一条通知（只列非 hold 策略；各策略一行，便于对比） */
+export function notifyAdviceBatch(fundName: string, code: string, items: AdviceNotifyItem[]): void {
+  const nonHold = items.filter((x) => x.action !== 'hold')
+  if (nonHold.length === 0) return
+  const title = `【AI 建议】${fundName}（${code}）` + nonHold.map((x) => `｜${x.strategyName}→${ACTION_TEXT[x.action] ?? x.action}`).join('')
+  const body = nonHold.map((x) => `${x.strategyName}（置信 ${x.confidence}%）：${x.reason}`).join('\n')
+  notify({ title, body })
+}

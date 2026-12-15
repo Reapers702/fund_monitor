@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
-import { NCard, NForm, NFormItem, NInput, NInputNumber, NSelect, NButton, NDivider, NSpace, NSpin, NAlert, NSwitch, NTable, NTag, useMessage } from 'naive-ui'
+import { NCard, NForm, NFormItem, NInput, NInputNumber, NSelect, NButton, NDivider, NSpace, NSpin, NAlert, NSwitch, NTable, NTag, NCheckbox, NCheckboxGroup, useMessage } from 'naive-ui'
+import { strategyMetas, loadStrategyMetas } from '../strategyMeta'
 
 const message = useMessage()
 const loading = ref(true)
@@ -55,6 +56,7 @@ const form = ref({
   estimateIntervalSeconds: 300,
   analyzerMinutes: '35',
   rulesInLLM: true,
+  strategies: ['rule'] as string[],
   alertsEnabled: true,
   navMovePct: 3,
   estimateMovePct: 3,
@@ -83,6 +85,10 @@ async function load(): Promise<void> {
       estimateIntervalSeconds: cfg.fetcher.estimateIntervalSeconds,
       analyzerMinutes: cfg.analyzer.minutes,
       rulesInLLM: cfg.analyzer.rulesInLLM,
+      strategies:
+        Array.isArray(cfg.analyzer.strategies) && cfg.analyzer.strategies.length > 0
+          ? cfg.analyzer.strategies
+          : ['rule'],
       alertsEnabled: cfg.alerts.enabled,
       navMovePct: cfg.alerts.navMovePct,
       estimateMovePct: cfg.alerts.estimateMovePct,
@@ -95,6 +101,7 @@ async function load(): Promise<void> {
     }
     info.value = await window.api.getAppInfo()
     form.value.autoLaunch = await window.api.getAutoLaunch()
+    await loadStrategyMetas()
     const [cur, all] = await Promise.all([window.api.userGetCurrent(), window.api.userList()])
     currentUser.value = cur
     users.value = all
@@ -130,7 +137,11 @@ async function save(): Promise<void> {
         holdingsRefreshDays: form.value.holdingsRefreshDays,
         estimateIntervalSeconds: form.value.estimateIntervalSeconds
       },
-      analyzer: { minutes: form.value.analyzerMinutes, rulesInLLM: form.value.rulesInLLM },
+      analyzer: {
+        minutes: form.value.analyzerMinutes,
+        rulesInLLM: form.value.rulesInLLM,
+        strategies: form.value.strategies.length > 0 ? form.value.strategies : ['rule']
+      },
       alerts: {
         enabled: form.value.alertsEnabled,
         navMovePct: form.value.navMovePct,
@@ -254,9 +265,23 @@ async function runAlerts(): Promise<void> {
           <n-form-item label="AI 分析时间（分钟）">
             <n-input v-model:value="form.analyzerMinutes" placeholder="如 35（每日 15:35）" />
           </n-form-item>
+          <n-form-item label="AI 策略（可多选）">
+            <div class="strategy-pick">
+              <n-checkbox-group v-model:value="form.strategies">
+                <n-space vertical :size="6">
+                  <n-checkbox v-for="s in strategyMetas" :key="s.id" :value="s.id">
+                    {{ s.name }}（{{ s.description }}）
+                  </n-checkbox>
+                </n-space>
+              </n-checkbox-group>
+              <span class="setting-hint">
+                多选时每只基金按所选策略各分析一次，结果分别入库、在详情页分栏对比、复盘分开统计。至少保留一个策略（空选保存时自动回退规则策略）。
+              </span>
+            </div>
+          </n-form-item>
           <n-form-item label="规则分注入 AI 分析">
             <n-switch v-model:value="form.rulesInLLM" />
-            <span class="setting-hint">开启后每次 AI 分析会把规则引擎的四轴参考分注入提示词，作为交叉验证信号之一</span>
+            <span class="setting-hint">仅对规则策略生效：开启后把规则引擎的四轴参考分注入提示词；自主策略不喂规则分以免锚定</span>
           </n-form-item>
           <n-form-item label="抓取通道">
             <n-select
@@ -357,6 +382,12 @@ async function runAlerts(): Promise<void> {
 .mono {
   font-family: monospace;
   font-size: 12px;
+}
+
+.strategy-pick {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .opt-hint {

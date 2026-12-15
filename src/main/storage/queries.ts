@@ -3,6 +3,7 @@
 import type { Pool } from 'pg'
 import type { PortfolioHolding } from '../portfolio/portfolio'
 import type { NavLike } from '../analyzer/metrics'
+import { strategyOrder } from '../analyzer/strategies'
 import { latestTradingDayStr } from '../scheduler/tradingCalendar'
 
 /**
@@ -29,9 +30,11 @@ export interface FundCard {
   estTime: string | null
   estSource: string | null // tracking_index / theme_etf
   holdingsDate: string | null
-  adviceAction: string | null // 最新 AI 建议：add / reduce / hold
+  adviceAction: string | null // 最新 AI 建议（优先规则策略，其次最新）：add / reduce / hold
   adviceConfidence: number | null
   adviceDate: string | null // 建议交易日 YYYY-MM-DD
+  /** 各策略最新一条建议（多策略对比展示用；按规则→自主排序） */
+  advices: { strategy: string; action: string; confidence: number | null; date: string }[]
 }
 
 export async function listFunds(pool: Pool, userId: number): Promise<FundCard[]> {
@@ -44,29 +47,48 @@ export async function listFunds(pool: Pool, userId: number): Promise<FundCard[]>
     jzzzl: string | null
     created_at: Date | null
     holdings_date: string | null
-    advice_action: string | null
-    advice_confidence: string | null
-    advice_date: string | null
   }>(
     `SELECT f.fund_code, f.fund_name, uf.is_active,
             n.trade_date, n.dwjz, n.jzzzl, n.created_at,
-            (SELECT to_char(max(report_date), 'YYYY-MM-DD') FROM fund_holdings h WHERE h.fund_code = f.fund_code) AS holdings_date,
-            a.action AS advice_action, a.confidence AS advice_confidence,
-            to_char(a.trade_date, 'YYYY-MM-DD') AS advice_date
+            (SELECT to_char(max(report_date), 'YYYY-MM-DD') FROM fund_holdings h WHERE h.fund_code = f.fund_code) AS holdings_date
      FROM user_fund uf
      JOIN fund_basic f ON f.fund_code = uf.fund_code
      LEFT JOIN LATERAL (
        SELECT trade_date, dwjz, jzzzl, created_at FROM fund_nav_daily
        WHERE fund_code = f.fund_code ORDER BY trade_date DESC LIMIT 1
      ) n ON true
-     LEFT JOIN LATERAL (
-       SELECT action, confidence, trade_date FROM ds_advice
-       WHERE fund_code = f.fund_code AND user_id = $1 ORDER BY trade_date DESC, id DESC LIMIT 1
-     ) a ON true
      WHERE uf.user_id = $1
      ORDER BY uf.is_active DESC, f.fund_code`,
     [userId]
   )
+  // 各策略最新一条建议（多策略：规则/自主各自展示；老数据 strategy 默认 rule）
+  const advs = await pool.query<{
+    fund_code: string
+    strategy: string
+    action: string
+    confidence: string | null
+    trade_date: string
+  }>(
+    `SELECT DISTINCT ON (fund_code, strategy)
+            fund_code, strategy, action, confidence,
+            to_char(trade_date, 'YYYY-MM-DD') AS trade_date
+     FROM ds_advice
+     WHERE user_id = $1
+     ORDER BY fund_code, strategy, trade_date DESC, id DESC`,
+    [userId]
+  )
+  const advMap = new Map<string, { strategy: string; action: string; confidence: number | null; date: string }[]>()
+  for (const a of advs.rows) {
+    const arr = advMap.get(a.fund_code) ?? []
+    arr.push({
+      strategy: a.strategy ?? 'rule',
+      action: a.action,
+      confidence: a.confidence === null ? null : Number(a.confidence),
+      date: a.trade_date
+    })
+    advMap.set(a.fund_code, arr)
+  }
+  for (const arr of advMap.values()) arr.sort((x, y) => strategyOrder(x.strategy) - strategyOrder(y.strategy))
   // 估值单独查（最新一次采样；盘中高频，无需按服务器日期过滤——采样本身就在交易时段）
   const ests = await pool.query<{ fund_code: string; est_pct: string | null; est_time: Date; source: string }>(
     `SELECT DISTINCT ON (fund_code) fund_code, est_pct, est_time, source
@@ -81,6 +103,8 @@ export async function listFunds(pool: Pool, userId: number): Promise<FundCard[]>
   const navTarget = latestTradingDayStr()
   return r.rows.map((row) => {
     const navDate = row.trade_date ? dateOnly(row.trade_date) : null
+    const advList = advMap.get(row.fund_code) ?? []
+    const primary = advList.find((a) => a.strategy === 'rule') ?? advList[0]
     return {
       code: row.fund_code,
       name: row.fund_name,
@@ -92,9 +116,10 @@ export async function listFunds(pool: Pool, userId: number): Promise<FundCard[]>
       navPending: navDate === null || navDate < navTarget,
       ...(estMap.get(row.fund_code) ?? { estPct: null, estTime: null, estSource: null }),
       holdingsDate: row.holdings_date,
-      adviceAction: row.advice_action,
-      adviceConfidence: row.advice_confidence === null ? null : Number(row.advice_confidence),
-      adviceDate: row.advice_date
+      adviceAction: primary?.action ?? null,
+      adviceConfidence: primary?.confidence ?? null,
+      adviceDate: primary?.date ?? null,
+      advices: advList
     }
   })
 }
@@ -239,6 +264,8 @@ export interface AdviceRow {
   reason: string | null
   confidence: number | null
   suggestedPct: number | null // 建议该基金占组合比例 %（模型未给出为 null）
+  /** 策略标识：rule=规则主导 / autonomous=自主判断（老数据默认 rule） */
+  strategy: string
   createdAt: string
 }
 
@@ -250,9 +277,10 @@ export async function adviceList(pool: Pool, code: string, userId: number, limit
     reason: string | null
     confidence: string | null
     suggested_pct: string | null
+    strategy: string | null
     created_at: Date
   }>(
-    `SELECT id, trade_date, action, reason, confidence, suggested_pct, created_at FROM ds_advice
+    `SELECT id, trade_date, action, reason, confidence, suggested_pct, strategy, created_at FROM ds_advice
      WHERE fund_code = $1 AND user_id = $2 ORDER BY trade_date DESC, id DESC LIMIT $3`,
     [code, userId, limit]
   )
@@ -263,6 +291,7 @@ export async function adviceList(pool: Pool, code: string, userId: number, limit
     reason: x.reason,
     confidence: x.confidence === null ? null : Number(x.confidence),
     suggestedPct: x.suggested_pct === null ? null : Number(x.suggested_pct),
+    strategy: x.strategy ?? 'rule',
     createdAt: x.created_at.toISOString()
   }))
 }

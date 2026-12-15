@@ -27,7 +27,12 @@ interface AppConfig {
   aiFund: PgConfig
   deepseek: { apiKey: string; baseUrl: string; model: string }
   fetcher: { navCheckMinutes: number; holdingsRefreshDays: number; estimateIntervalSeconds: number }
-  analyzer: { minutes: string; rulesInLLM: boolean }
+  analyzer: {
+    minutes: string
+    rulesInLLM: boolean
+    /** 启用的 AI 策略（可多选：rule=规则主导 / autonomous=自主判断） */
+    strategies: string[]
+  }
   // 桌面提醒阈值（0 = 关闭该项；语义见 src/main/alerts/rules.ts）
   alerts: {
     enabled: boolean
@@ -40,6 +45,17 @@ interface AppConfig {
   }
   fetch: { channel: 'node' | 'browser' | 'auto' }
   funds: string[]
+}
+
+// ---------- 策略元数据（主进程策略注册表下发，UI 不硬编码策略列表） ----------
+
+interface StrategyMeta {
+  id: string
+  name: string
+  shortName: string
+  description: string
+  temperature: number
+  maxTokens: number
 }
 
 // 提醒检查结果（alerts:run 返回）
@@ -68,6 +84,8 @@ interface FundCard {
   adviceAction: string | null
   adviceConfidence: number | null
   adviceDate: string | null
+  /** 各策略最新一条建议（多策略对比展示） */
+  advices: { strategy: string; action: string; confidence: number | null; date: string }[]
 }
 
 interface FundSyncResult {
@@ -117,6 +135,7 @@ interface AdviceRow {
   reason: string | null
   confidence: number | null
   suggestedPct: number | null // 建议该基金占组合比例 %（模型未给出为 null）
+  strategy: string // 策略标识：rule / autonomous
   createdAt: string
 }
 
@@ -157,6 +176,8 @@ interface FundDetail {
   holdings: { reportDate: string | null; rows: HoldingWithStock[] }
   advice: AdviceRow[]
   adviceReview: AdviceReview
+  /** 按策略分开的复盘统计（rule / autonomous），用于对比各策略命中率 */
+  adviceReviewByStrategy: Record<string, AdviceReview>
   metrics: FundMetrics
   relativeStrength: RelativeStrength | null // 基准日K取不到时为 null（只展示基金自身指标）
   currentWeightPct: number | null // 该基金当前占组合比例 %（无持仓为 null，用于对比建议仓位）
@@ -202,6 +223,7 @@ interface AdviceReviewItem {
   tradeDate: string
   action: string
   confidence: number | null
+  strategy: string
   entryDate: string | null
   entryNav: number | null
   returns: (number | null)[] // 与 horizons 对齐的后续涨跌 %
@@ -234,19 +256,22 @@ interface AdviceReview {
   stats: AdviceReviewStat[]
 }
 
-// AI 分析运行结果（advice:analyze 返回）
+// AI 分析运行结果（advice:analyze 返回；多策略时每个策略一条）
 interface AdviceRunResult {
   ok: boolean
   skipped: boolean
   reason: string | null
-  advice: {
+  advices: {
+    strategy: string
+    strategyName: string
     action: 'add' | 'reduce' | 'hold'
     confidence: number
     reason: string
     suggestedPct: number | null
     tradeDate: string
     inserted: boolean
-  } | null
+  }[]
+  errors: { strategy: string; error: string }[]
 }
 
 // 行情+估值采集结果（quotes:run 返回）
@@ -281,6 +306,14 @@ interface AnalyzeAllRunResult {
       action?: string
       confidence?: number
       reason?: string
+      advices?: {
+        strategy: string
+        strategyName: string
+        action: string
+        confidence: number
+        reason: string
+      }[]
+      errors?: { strategy: string; error: string }[]
     }[]
   } | null
 }
@@ -595,6 +628,7 @@ interface FundApi {
   portfolioAnalysis: () => Promise<PortfolioAnalysis>
   newsRecent: (limit?: number) => Promise<NewsRow[]>
   configGet: () => Promise<AppConfig>
+  strategiesList: () => Promise<StrategyMeta[]>
   configSave: (patch: Record<string, unknown>) => Promise<AppConfig>
   schedulerStatus: () => Promise<SchedulerStatus>
   alertsRun: () => Promise<AlertRunResult>

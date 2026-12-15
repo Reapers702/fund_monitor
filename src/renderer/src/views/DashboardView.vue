@@ -17,6 +17,7 @@ import {
   useMessage
 } from 'naive-ui'
 import { isRunning, taskOf, taskPercent } from '../taskMonitor'
+import { strategyShort, loadStrategyMetas } from '../strategyMeta'
 
 const router = useRouter()
 const message = useMessage()
@@ -271,6 +272,7 @@ function adviceText(action: string | null): string {
 let schedulerTimer: number | null = null
 
 onMounted(() => {
+  void loadStrategyMetas()
   void load()
   void loadScheduler()
   schedulerTimer = window.setInterval(() => void loadScheduler(), 15_000)
@@ -473,13 +475,23 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="card-foot">
-            <span class="advice" :class="`advice-${f.adviceAction ?? 'none'}`">{{
-              adviceText(f.adviceAction)
-            }}</span>
-            <span v-if="f.adviceAction && f.adviceConfidence !== null" class="foot-muted"
-              >置信 {{ f.adviceConfidence }}%</span
-            >
-            <span v-if="f.adviceDate" class="foot-muted">{{ f.adviceDate }}</span>
+            <template v-if="f.advices && f.advices.length > 0">
+              <span v-for="a in f.advices" :key="a.strategy" class="advice-pair">
+                <span class="advice-strategy">{{ strategyShort(a.strategy) }}</span>
+                <span class="advice" :class="`advice-${a.action}`">{{ adviceText(a.action) }}</span>
+                <span v-if="a.confidence !== null" class="foot-muted">{{ a.confidence }}%</span>
+              </span>
+              <span v-if="f.adviceDate" class="foot-muted">{{ f.adviceDate }}</span>
+            </template>
+            <template v-else>
+              <span class="advice" :class="`advice-${f.adviceAction ?? 'none'}`">{{
+                adviceText(f.adviceAction)
+              }}</span>
+              <span v-if="f.adviceAction && f.adviceConfidence !== null" class="foot-muted"
+                >置信 {{ f.adviceConfidence }}%</span
+              >
+              <span v-if="f.adviceDate" class="foot-muted">{{ f.adviceDate }}</span>
+            </template>
             <span class="spacer" />
             <span v-if="f.holdingsDate" class="foot-muted" title="最新季报重仓股报告期"
               >重仓 {{ f.holdingsDate }}</span
@@ -842,6 +854,17 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   color: #fff;
   background: var(--flat-color);
+}
+
+.advice-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.advice-strategy {
+  font-size: 11px;
+  color: var(--text-color-3);
 }
 
 .advice-add {

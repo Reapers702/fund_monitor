@@ -50,6 +50,7 @@ const api: FundApi = {
   newsRecent: (limit?: number): Promise<NewsRow[]> => ipcRenderer.invoke('news:recent', limit),
 
   configGet: (): Promise<AppConfig> => ipcRenderer.invoke('config:get'),
+  strategiesList: (): Promise<StrategyMeta[]> => ipcRenderer.invoke('strategies:list'),
   configSave: (patch: Record<string, unknown>): Promise<AppConfig> =>
     ipcRenderer.invoke('config:save', patch),
   schedulerStatus: (): Promise<SchedulerStatus> => ipcRenderer.invoke('scheduler:status'),

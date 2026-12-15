@@ -6,6 +6,7 @@ import {
   NTable, NAlert, NRadioGroup, NRadioButton, useMessage
 } from 'naive-ui'
 import * as echarts from 'echarts'
+import { strategyName, strategyOrder, loadStrategyMetas } from '../strategyMeta'
 
 const route = useRoute()
 const router = useRouter()
@@ -145,6 +146,29 @@ function actionTag(action: string): { type: 'success' | 'warning' | 'info'; text
   return { type: 'info', text: '持有' }
 }
 
+// ---------- 多策略展示（策略名称/顺序由主进程注册表下发，见 strategyMeta.ts） ----------
+
+function strategyTagType(s: string): 'info' | 'warning' | 'default' {
+  const i = strategyOrder(s)
+  return i === 0 ? 'info' : i === 1 ? 'warning' : 'default'
+}
+
+/** 建议按交易日分组，同一天内按策略排序（规则 → 自主），便于并排对比两个策略的结论 */
+const adviceGroups = computed(() => {
+  const map = new Map<string, AdviceRow[]>()
+  for (const a of detail.value?.advice ?? []) {
+    const arr = map.get(a.tradeDate) ?? []
+    arr.push(a)
+    map.set(a.tradeDate, arr)
+  }
+  return [...map.entries()].map(([tradeDate, items]) => ({
+    tradeDate,
+    items: [...items].sort(
+      (x, y) => strategyOrder(x.strategy) - strategyOrder(y.strategy) || y.id - x.id
+    )
+  }))
+})
+
 // ---------- 建议复盘（analyzer/review 计算，随 fund:detail 返回） ----------
 
 /** 建议 id → 复盘结果（入场日 + 后续各周期涨跌/是否命中） */
@@ -154,13 +178,29 @@ const reviewItems = computed(() => {
   return m
 })
 
-const reviewStats = computed(() => detail.value?.adviceReview.stats ?? [])
-const reviewHorizons = computed(() => detail.value?.adviceReview.horizons ?? [])
+/** 复盘策略筛选：全部策略 / 各策略单独统计（对比规则与自主的表现） */
+const reviewStrategy = ref<string>('all')
+const reviewStrategyOptions = computed(() => {
+  const keys = Object.keys(detail.value?.adviceReviewByStrategy ?? {})
+  return [
+    { label: '全部策略', value: 'all' },
+    ...keys.map((k) => ({ label: strategyName(k), value: k }))
+  ]
+})
+const activeReview = computed<AdviceReview | null>(() => {
+  const d = detail.value
+  if (!d) return null
+  if (reviewStrategy.value === 'all') return d.adviceReview
+  return d.adviceReviewByStrategy?.[reviewStrategy.value] ?? d.adviceReview
+})
+
+const reviewStats = computed(() => activeReview.value?.stats ?? [])
+const reviewHorizons = computed(() => activeReview.value?.horizons ?? [])
 /** 是否已有满期可复盘样本（含 hold——hold 虽无方向，其后续收益仍有参考价值） */
 const hasReviewSamples = computed(() => reviewStats.value.some((s) => s.evaluated > 0))
 
 /** 命中率最小样本数（由主进程下发，避免此处另存一份阈值） */
-const minSampleForRate = computed(() => detail.value?.adviceReview.minSampleForRate ?? 10)
+const minSampleForRate = computed(() => activeReview.value?.minSampleForRate ?? 10)
 
 /** 样本不足的周期（有样本但达不到给结论的门槛），用于提示"别当结论看" */
 const insufficientHorizons = computed(() => reviewStats.value.filter((s) => s.evaluated > 0 && s.matured < minSampleForRate.value))
@@ -273,12 +313,15 @@ async function runAdvice(): Promise<void> {
   analyzing.value = true
   try {
     const r = await window.api.adviceAnalyze(code)
-    if (r.skipped || !r.advice) {
+    if (r.skipped || r.advices.length === 0) {
       message.warning(r.reason ?? '分析跳过（可能未配置 DeepSeek Key 或数据不足）')
-    } else if (r.advice.inserted) {
-      message.success(`分析完成：${actionTag(r.advice.action).text}（置信度 ${r.advice.confidence}%）`)
     } else {
-      message.info(`已完成（今日已有记录）：${actionTag(r.advice.action).text}`)
+      const summary = r.advices
+        .map((a) => `${a.strategyName}：${actionTag(a.action).text}（${a.confidence}%）`)
+        .join('｜')
+      if (r.advices.some((a) => a.inserted)) message.success(`分析完成：${summary}`)
+      else message.info(`已完成（今日已有记录）：${summary}`)
+      if (r.reason) message.warning(r.reason)
     }
     await load() // 刷新建议列表
   } catch (e) {
@@ -289,6 +332,7 @@ async function runAdvice(): Promise<void> {
 }
 
 onMounted(() => {
+  void loadStrategyMetas()
   void load()
   window.addEventListener('resize', resizeChart)
 })
@@ -499,42 +543,69 @@ watch(
           </template>
           <n-empty v-if="detail.advice.length === 0" description="暂无建议记录，点击右上角「立即分析」生成" />
           <div v-else class="advice-list">
-            <n-alert v-for="a in detail.advice" :key="a.id" :type="actionTag(a.action).type" class="advice-item">
-              <div class="advice-head">
-                <n-tag size="small" :type="actionTag(a.action).type" :bordered="false">
-                  {{ actionTag(a.action).text }}
-                </n-tag>
-                <span class="advice-date">{{ fmtDateTime(a.createdAt) }}</span>
-                <span class="advice-trade-date">交易日 {{ a.tradeDate }}</span>
-                <span v-if="a.confidence !== null" class="advice-conf">置信度 {{ a.confidence }}%</span>
-                <span v-if="a.suggestedPct !== null" class="advice-position">
-                  建议仓位 {{ a.suggestedPct }}%
-                  <template v-if="detail.currentWeightPct !== null">（当前 {{ detail.currentWeightPct }}%）</template>
-                </span>
+            <div v-for="g in adviceGroups" :key="g.tradeDate" class="advice-day">
+              <div class="advice-day-head">交易日 {{ g.tradeDate }}</div>
+              <div class="advice-grid" :class="{ dual: g.items.length > 1 }">
+                <n-alert
+                  v-for="a in g.items"
+                  :key="a.id"
+                  :type="actionTag(a.action).type"
+                  class="advice-item"
+                >
+                  <div class="advice-head">
+                    <n-tag size="small" :type="strategyTagType(a.strategy)" :bordered="false">
+                      {{ strategyName(a.strategy) }}
+                    </n-tag>
+                    <n-tag size="small" :type="actionTag(a.action).type" :bordered="false">
+                      {{ actionTag(a.action).text }}
+                    </n-tag>
+                    <span class="advice-date">{{ fmtDateTime(a.createdAt) }}</span>
+                    <span v-if="a.confidence !== null" class="advice-conf">置信度 {{ a.confidence }}%</span>
+                    <span v-if="a.suggestedPct !== null" class="advice-position">
+                      建议仓位 {{ a.suggestedPct }}%
+                      <template v-if="detail.currentWeightPct !== null">（当前 {{ detail.currentWeightPct }}%）</template>
+                    </span>
+                  </div>
+                  <div class="advice-reason">{{ a.reason ?? '（无理由）' }}</div>
+                  <!-- 事后实际走势：入场日 = 建议后首个交易日 -->
+                  <div v-if="revOf(a.id)?.entryDate" class="advice-actual">
+                    <span class="actual-label">建议后（{{ revOf(a.id)?.entryDate }} 起）</span>
+                    <span v-for="(h, i) in reviewHorizons" :key="h" class="actual-cell">
+                      {{ h }}日
+                      <span :class="pctClass(revOf(a.id)?.returns[i] ?? null)">{{ fmtRet(revOf(a.id)?.returns[i]) }}</span>
+                      <span
+                        v-if="revOf(a.id)?.hits[i] !== null && revOf(a.id)?.hits[i] !== undefined"
+                        :class="revOf(a.id)?.hits[i] ? 'hit' : 'miss'"
+                      >
+                        {{ revOf(a.id)?.hits[i] ? '✓' : '✗' }}
+                      </span>
+                    </span>
+                  </div>
+                  <div v-else class="advice-actual muted">建议后走势数据不足（净值未更新或建议过新）</div>
+                </n-alert>
               </div>
-              <div class="advice-reason">{{ a.reason ?? '（无理由）' }}</div>
-              <!-- 事后实际走势：入场日 = 建议后首个交易日 -->
-              <div v-if="revOf(a.id)?.entryDate" class="advice-actual">
-                <span class="actual-label">建议后（{{ revOf(a.id)?.entryDate }} 起）</span>
-                <span v-for="(h, i) in reviewHorizons" :key="h" class="actual-cell">
-                  {{ h }}日
-                  <span :class="pctClass(revOf(a.id)?.returns[i] ?? null)">{{ fmtRet(revOf(a.id)?.returns[i]) }}</span>
-                  <span
-                    v-if="revOf(a.id)?.hits[i] !== null && revOf(a.id)?.hits[i] !== undefined"
-                    :class="revOf(a.id)?.hits[i] ? 'hit' : 'miss'"
-                  >
-                    {{ revOf(a.id)?.hits[i] ? '✓' : '✗' }}
-                  </span>
-                </span>
-              </div>
-              <div v-else class="advice-actual muted">建议后走势数据不足（净值未更新或建议过新）</div>
-            </n-alert>
+            </div>
           </div>
         </n-card>
 
         <n-card title="AI 建议复盘" class="review-card">
           <template #header-extra>
-            <span class="review-note">对照实际净值检验建议方向</span>
+            <div class="review-head">
+              <span class="review-note">对照实际净值检验建议方向</span>
+              <n-radio-group
+                v-if="reviewStrategyOptions.length > 2"
+                v-model:value="reviewStrategy"
+                size="small"
+              >
+                <n-radio-button
+                  v-for="o in reviewStrategyOptions"
+                  :key="o.value"
+                  :value="o.value"
+                >
+                  {{ o.label }}
+                </n-radio-button>
+              </n-radio-group>
+            </div>
           </template>
           <n-empty v-if="!hasReviewSamples" description="暂无可复盘样本：建议需满 5/10/20 个交易日才能评估后续走势" />
           <template v-else>
@@ -787,7 +858,41 @@ watch(
 }
 
 .advice-item {
-  margin-bottom: 12px;
+  margin-bottom: 0;
+}
+
+.advice-day {
+  margin-bottom: 14px;
+}
+
+.advice-day-head {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-color-3);
+  margin-bottom: 6px;
+}
+
+.advice-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+
+.advice-grid.dual {
+  grid-template-columns: 1fr 1fr;
+}
+
+@media (max-width: 960px) {
+  .advice-grid.dual {
+    grid-template-columns: 1fr;
+  }
+}
+
+.review-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 .advice-head {

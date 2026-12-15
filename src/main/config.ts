@@ -2,6 +2,8 @@ import { app } from 'electron'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
 import { setFetchChannel } from './crawler/channel'
+import { normalizeStrategies } from './analyzer/strategies'
+import type { StrategyId } from './analyzer/strategies'
 
 // 配置结构（与计划书 §7.5 一致）
 export interface PgConfig {
@@ -24,7 +26,12 @@ export interface AppConfig {
     holdingsRefreshDays: number
     estimateIntervalSeconds: number
   }
-  analyzer: { minutes: string; rulesInLLM: boolean }
+  analyzer: {
+    minutes: string
+    rulesInLLM: boolean
+    /** 启用的 AI 策略（可多选；多选时每只基金按每个策略各跑一次） */
+    strategies: StrategyId[]
+  }
   // 桌面提醒阈值（0 = 关闭该项；详见 src/main/alerts/rules.ts 的语义说明）
   alerts: {
     enabled: boolean
@@ -50,7 +57,7 @@ const DEFAULTS: AppConfig = {
     holdingsRefreshDays: 7,
     estimateIntervalSeconds: 300
   },
-  analyzer: { minutes: '35', rulesInLLM: true },
+  analyzer: { minutes: '35', rulesInLLM: true, strategies: ['rule'] },
   alerts: {
     enabled: true,
     navMovePct: 3,
@@ -221,6 +228,7 @@ export function loadConfig(): AppConfig {
   try {
     const raw = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
     const cfg = mergeDefaults(DEFAULTS, raw)
+    cfg.analyzer.strategies = normalizeStrategies(cfg.analyzer.strategies)
     resolveAiFund(cfg)
     // .env 开发回退：config.json 中为空的字段用 .env 补全（显式配置优先）
     applyEnvOverrides(cfg, loadDotEnvOverrides(), { fillOnlyEmpty: true })

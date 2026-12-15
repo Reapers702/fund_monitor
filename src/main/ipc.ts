@@ -25,13 +25,14 @@ import {
 import { analyzePortfolio, currentWeightPct } from './portfolio/portfolio'
 import { findTrackingIndex } from './crawler/estimate'
 import { syncFund } from './fund'
-import { analyzeFund, saveAdvice, todayStr } from './analyzer/analyze'
+import { analyzeFundWithStrategies, saveAdvice, todayStr } from './analyzer/analyze'
+import { normalizeStrategies, strategyMeta, STRATEGY_LIST } from './analyzer/strategies'
 import { evaluateAdviceReviews } from './analyzer/review'
 import { computeFundMetrics, computeRelativeStrength } from './analyzer/metrics'
 import { BENCHMARK_NAME, loadBenchmarkNav, clearBenchmarkCache } from './crawler/benchmark'
 import { valuationForFund } from './crawler/indexValuation'
 import { computeRuleScore } from './scorer/ruleScore'
-import { notifyAdvice } from './notifier'
+import { notifyAdviceBatch } from './notifier'
 import { runQuotesCore } from './quotes'
 import { runAnalyzeAllCore } from './analyze'
 import { getSchedulerState } from './scheduler'
@@ -215,6 +216,14 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
         loadBenchmarkNav(), // 基准失败返回 null → 只给基金自身指标，不阻断详情页
         listPositions(pool, uid)
       ])
+      // 各策略分开复盘（用于对比规则策略与自主策略的命中率/后续收益）
+      const adviceReviewByStrategy: Record<string, ReturnType<typeof evaluateAdviceReviews>> = {}
+      for (const s of [...new Set(adviceAll.map((a) => a.strategy))]) {
+        adviceReviewByStrategy[s] = evaluateAdviceReviews(
+          adviceAll.filter((a) => a.strategy === s),
+          navAll
+        )
+      }
       return {
         basic,
         nav: navAll.slice(-days),
@@ -222,6 +231,7 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
         holdings,
         advice: adviceAll.slice(0, 20),
         adviceReview: evaluateAdviceReviews(adviceAll, navAll),
+        adviceReviewByStrategy,
         metrics: computeFundMetrics(navAll),
         relativeStrength: benchNav
           ? computeRelativeStrength(navAll, benchNav, [20, 60], BENCHMARK_NAME)
@@ -245,7 +255,7 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
     try {
       await ensureSchema(pool)
       const uid = getCurrentUserId()
-      const r = await analyzeFund(
+      const { advices, errors } = await analyzeFundWithStrategies(
         {
           pool,
           aiFundPool,
@@ -255,19 +265,59 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
         },
         code,
         null,
-        uid
+        uid,
+        normalizeStrategies(cfg.analyzer.strategies)
       )
-      if (!r) return { ok: false, skipped: true, reason: '未配置 Key 或数据不足', advice: null }
-      const tradeDate = todayStr()
-      const inserted = await saveAdvice(pool, code, r, tradeDate, uid)
-      if (r.action !== 'hold') {
-        const basic = await fundBasic(pool, code)
-        notifyAdvice(basic?.name ?? code, code, r.action, r.confidence, r.reason)
+      if (advices.length === 0) {
+        return {
+          ok: false,
+          skipped: true,
+          reason: errors[0]?.error ?? '未配置 Key 或数据不足',
+          advices: [],
+          errors
+        }
       }
-      return { ok: true, skipped: false, reason: null, advice: { ...r, tradeDate, inserted } }
+      const tradeDate = todayStr()
+      const saved: AdviceRunResult['advices'] = []
+      for (const r of advices) {
+        const inserted = await saveAdvice(pool, code, r, tradeDate, uid)
+        saved.push({
+          strategy: r.strategy,
+          strategyName: strategyMeta(r.strategy).name,
+          action: r.action,
+          confidence: r.confidence,
+          reason: r.reason,
+          suggestedPct: r.suggestedPct,
+          tradeDate,
+          inserted
+        })
+      }
+      if (saved.some((x) => x.action !== 'hold')) {
+        const basic = await fundBasic(pool, code)
+        notifyAdviceBatch(
+          basic?.name ?? code,
+          code,
+          saved.map((x) => ({
+            strategyName: x.strategyName,
+            action: x.action,
+            confidence: x.confidence,
+            reason: x.reason
+          }))
+        )
+      }
+      return {
+        ok: true,
+        skipped: false,
+        reason:
+          errors.length > 0
+            ? errors.map((e) => `${strategyMeta(e.strategy).name}失败：${e.error}`).join('；')
+            : null,
+        advices: saved,
+        errors
+      }
     } catch (e) {
       console.error(`[ipc] advice:analyze ${code} 失败:`, (e as Error).message)
-      return { ok: false, skipped: false, reason: (e as Error).message, advice: null }
+      return { ok: false, skipped: false, reason: (e as Error).message, advices: [], errors: [] }
     } finally {
       await pool.end().catch(() => {})
       await aiFundPool.end().catch(() => {})
@@ -605,6 +655,11 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
     return loadConfig()
   })
 
+  // 策略元数据（供设置页动态渲染策略多选、页面按注册表显示策略名称，新增策略无需改 UI）
+  ipcMain.handle('strategies:list', () => {
+    return STRATEGY_LIST
+  })
+
   ipcMain.handle('config:save', (_e, patch: Record<string, unknown>): AppConfig => {
     const cfg = loadConfig()
     // 只允许白名单字段覆盖（防渲染进程写入任意键）
@@ -614,6 +669,8 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
         ;(cfg as unknown as Record<string, unknown>)[key] = patch[key]
       }
     }
+    // 策略列表至少保留一个合法策略（防渲染进程传空数组/非法值）
+    cfg.analyzer.strategies = normalizeStrategies(cfg.analyzer.strategies)
     saveConfig(cfg)
     return cfg
   })

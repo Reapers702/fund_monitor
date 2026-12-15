@@ -41,6 +41,8 @@ import { loadIndexValuation, formatValuationBlock } from './valuation'
 import { BENCHMARK_NAME, loadBenchmarkNav } from '../crawler/benchmark'
 import { ESTIMATE_SOURCE_NAMES } from '../crawler/estimate'
 import { parseAdvice } from './parse'
+import { DEFAULT_POLICY, getStrategy, normalizeStrategies, strategyMeta } from './strategies'
+import type { PromptPolicy, StrategyId } from './strategies'
 
 export interface AnalyzeInput {
   code: string
@@ -54,6 +56,8 @@ export interface AnalyzeResult {
   reason: string
   /** 建议该基金占组合比例 %（模型未给出为 null） */
   suggestedPct: number | null
+  /** 产出该建议的策略（rule / autonomous） */
+  strategy: StrategyId
   raw: string
 }
 
@@ -133,77 +137,14 @@ export function formatTimeContext(t: TimeContext): string {
   return `分析时点：${t.date}（周${t.weekday}，${dayTag}，${t.phase}）。${navTag}。`
 }
 
-/** 建议策略阈值（与 alerts 配置共用止盈/止损线；0/未传时回退默认值） */
-export interface PromptPolicy {
-  takeProfitPct: number
-  stopLossPct: number
-  /** 移动止盈：自持仓期最高收益率回撤多少个百分点触发 */
-  trailingGivebackPp: number
-  /** 超配减仓容忍带：超出目标市值该比例以上即 reduce */
-  overTargetReducePct: number
-  /** 左侧分批加仓的估值分位上限 */
-  leftBuyValuationPct: number
+export interface StrategyAdvice extends AnalyzeResult {
+  strategy: StrategyId
 }
 
-export const DEFAULT_POLICY: PromptPolicy = {
-  takeProfitPct: 12,
-  stopLossPct: 10,
-  trailingGivebackPp: 4,
-  overTargetReducePct: 5,
-  leftBuyValuationPct: 20
+export interface MultiAnalyzeResult {
+  advices: StrategyAdvice[]
+  errors: { strategy: StrategyId; error: string }[]
 }
-
-function pctNum(v: number): string {
-  return Number.isInteger(v) ? String(v) : v.toFixed(1)
-}
-
-/**
- * 构造系统提示词（导出供单测与 A/B 对比）。
- * 设计取向（2026-12 调整）：从"极度厌恶减仓"改为"止盈/止损/超配/破位四条减仓路径并行"，
- * 加仓由"三条件全满足"放宽为"右侧 2/3 或 左侧低估+企稳分批"，并把止盈线/止损线参数化。
- */
-export function buildSystemPrompt(p: Partial<PromptPolicy> = {}): string {
-  const { takeProfitPct: tp, stopLossPct: sl, trailingGivebackPp: gb, overTargetReducePct: over, leftBuyValuationPct: low } = {
-    ...DEFAULT_POLICY,
-    ...p
-  }
-  const trailTrigger = Math.max(1, Math.round(tp * 0.67))
-  return `你是基金投资分析助手。基于给定的场外基金数据（日净值走势、量化指标、盘中估值、重仓股近期表现、相关新闻、用户持仓与资金/目标仓位），给出独立的 加仓/减仓/持有 建议。
-总原则：在控制大回撤的前提下，让盈利充分兑现、让亏损及时止损——该买时买，达到止盈/超配/破位条件时果断分批减仓，不要用"持有观望"回避操作。
-规则：
-1. 只依据提供的数据判断，不编造未提供的信息。
-2. 输出且仅输出一个 JSON 对象，不要包含任何其他文字、markdown 代码块或解释。
-3. JSON 格式严格为：{"action":"add|reduce|hold","confidence":0~100,"reason":"中文理由，200字以内","suggestedPct":0~100 或 null}。
-4. action 含义：add=当前值得加仓；reduce=当前值得减仓/止盈/止损；hold=操作条件不满足时持有观望。
-5. 禁止默认观望，但也禁止证据不足就重仓。每个 add/reduce 必须给出明确触发信号；多空相抵时可用 hold，但 reason 必须说明缺哪个信号、出现什么条件就会行动，禁止只写"继续观察/等待企稳"这类套话。
-6. 加仓(add) 满足以下任一路径即可，不必等所有条件同时成立：
-   a) 右侧加仓：以下三项至少满足两项——① 动量或相对强弱转正（近20日收益为正，或相对沪深300近20日超额为正且未明显衰减）；② 止跌企稳（净值站上20日均线，或近5日不再创新低、回撤较前期高点收敛）；③ 催化剂（重仓股走强、资金流入、盈利/新闻偏暖）。
-   b) 左侧分批：板块估值分位 <${pctNum(low)}%（明显低估）且出现止跌企稳（近5日跌幅收窄/不再创新低/站上5日线）且无重大利空 → 可小仓分批加（单次不超过该基金目标缺口的 1/3 或剩余闲钱的 20%），不必等20日动量转正。
-   禁止：单日大涨（当日涨幅或盘中估值 >3%）时重仓追高；仍在加速下跌（近5日大跌且跌破前低）时抄底。
-7. 减仓(reduce) 有以下五条路径，满足任一条即可 reduce，不要求"破位+利空"双确认：
-   a) 止盈减仓：持仓收益率 ≥ 止盈线 ${pctNum(tp)}% → 建议 reduce 分批止盈（至少减当前仓位的 1/3）；若动量仍强可保留底仓，但必须给出 reduce，不得只 hold。
-   b) 移动止盈：持仓期最高收益率曾达到 ${pctNum(trailTrigger)}% 以上，且当前较持仓期最高点回撤 ≥ ${pctNum(gb)} 个百分点 → reduce 锁定利润（即使尚未跌破均线）。
-   c) 超配减仓：当前市值超过配置目标 ${pctNum(over)}% 以上 → reduce 回到目标附近；超过 ${pctNum(over * 2)}% 以上必须 reduce（估值分位高时更应执行）。
-   d) 风控/止损减仓：持仓收益率 ≤ −${pctNum(sl)}%，或净值跌破20日均线且近20日收益/超额为负、回撤持续加深 → reduce 控制回撤，不必等负面新闻确认；若已明确止跌企稳且估值分位极低，可改为 hold 并在 reason 说明。
-   e) 高位滞涨/利空：累计涨幅较大且出现高位滞涨、顶背离或利空新闻 → reduce。
-   仅单日情绪性回调、且未触及止盈/止损线、未超配时，可不减仓，避免过度恐慌。
-8. 反机械：净值跌破20日均线不等于看空，站上20日均线也不等于看多；结合动量、相对强弱、催化剂、估值分位与持仓收益综合判断，不要拿单一均线或回撤深度一刀切。
-9. 盘中估值为预测值、存在误差，仅供盘中参考；判断优先以收盘确认净值为准。
-10. 量化指标（年化收益/波动率/夏普/最大回撤/相对沪深300超额）已算好，直接使用，不要自行重算。
-11. 若给出了「组合上下文」，必须纳入：该基金与组合内其他基金高度重叠或高相关时，加仓是放大同一风险敞口而非分散风险，应更谨慎并说明；已在组合层面暴露过高的个股同理。但组合重叠只降低加仓力度，不能作为拒绝止盈/止损的理由。
-12. suggestedPct：加仓给高于当前的比例、减仓给低于当前的比例、持有给持平；add/reduce 必须尽量给出具体数字，无持仓把握才填 null。
-13. 若给出了「板块估值分位」，只作长周期贵/便宜的参考轴：分位极低（如 <20%）时，深跌更可能是"便宜"而非"趋势恶化"，此时减少破位减仓权重、支持左侧分批加仓，但不等于可以追高；分位极高（如 >80%）时，反弹更可能是"贵"而非"值得追"，此时减少加仓权重、对超配和止盈更果断。禁止仅凭估值分位下单。
-14. 新闻列表的方括号含义：[行业]=与该基金或其重仓股相关，[大盘]=行业新闻不足时的市场环境兜底（不可当成该基金的消息）；括号内是「日期|距今天数|情绪」。距今天数越大参考价值越低，超过 2 周且无摘要的旧闻不要当作"催化剂"。
-15. reason 必须点明触发了哪条路径/信号（右侧加仓/左侧分批/止盈/移动止盈/超配/止损/破位/利空/估值分位），并给出具体动作（加/减多少比例或金额、大约多少钱），说明为何达成或未达成操作条件，避免"等待企稳/观察再说"这类套话。
-16. 若给出了「资金与仓位」，当作资金约束使用：建议加仓时不得超出"剩余闲钱"（也不再重复建议已用满的仓位）；闲钱为负（已超支）时只考虑持有或减仓、禁止建议加仓。判断该基金仓位轻重时，同时参考"占已投入本金/占计划投入/占组合市值"三个比例，不要只看盈亏比例。减仓/止盈释放的资金回到闲钱。
-17. 「配置目标」（只在本基金设了目标占比时出现）与择时条件并用、不冲突：目标回答"该配多少"，择时回答"现在怎么操作"。
-   a) 有缺口（当前市值 < 目标金额）时，那是**待配置资金**，但不必一次打满：出现右侧信号或"低估+企稳"时按缺口分批补（单次不超过缺口 1/3 或剩余闲钱的 20%）；若动量差且未企稳，可以 hold 等信号，不要为了填缺口硬加。
-   b) 已超目标 ${pctNum(over)}% 以上应 reduce 回到目标附近；已超目标 ${pctNum(over * 2)}% 以上必须 reduce。高估值分位 + 超配时优先执行。
-   c) 未设目标占比的基金仍按第 6/7 条择时逻辑判断，不要用"配置缺口"为它开脱。
-18. 止盈/止损线以「资金与仓位」中给出的持仓收益轨迹为准：不要因为"长期看好"或"估值低"而放弃止盈/止损；止盈是分批兑现而不是清空，可保留底仓继续吃趋势；达到止盈线后只给 hold 属于违规。`
-}
-
-export const SYSTEM_PROMPT = buildSystemPrompt()
 
 /** 估值来源 → 中文说明（与 alerts/UI 共用一份，见 crawler/estimate.ts） */
 const SOURCE_NAMES = ESTIMATE_SOURCE_NAMES
@@ -254,7 +195,7 @@ export function formatCapitalBlock(
   position: PositionSummary | null,
   target: FundTarget | null = null,
   holdingPath: HoldingPath | null = null,
-  policy: Pick<PromptPolicy, 'takeProfitPct' | 'stopLossPct'> = DEFAULT_POLICY
+  policy: Pick<PromptPolicy, 'takeProfitPct' | 'stopLossPct'> | null = DEFAULT_POLICY
 ): string {
   const money = (v: number | null | undefined): string =>
     v === null || v === undefined ? '--' : v.toFixed(2)
@@ -296,8 +237,12 @@ export function formatCapitalBlock(
       const dd = holdingPath.drawdownFromPeakPct ?? 0
       const ddText =
         dd > 0.005 ? `较持仓期最高点回撤 ${dd.toFixed(2)} 个百分点` : '正处于持仓期最高点附近'
+      const thresholdText =
+        policy === null
+          ? ''
+          : `；止盈线 +${plain(policy.takeProfitPct)} / 止损线 −${plain(policy.stopLossPct)}`
       lines.push(
-        `- 持仓收益轨迹：持有约 ${holdingPath.holdingDays} 个交易日，持仓期最高收益率 ${signed(holdingPath.peakPnlPct)}（${holdingPath.peakDate ?? '--'}），当前 ${signed(holdingPath.currentPnlPct)}，${ddText}；止盈线 +${plain(policy.takeProfitPct)} / 止损线 −${plain(policy.stopLossPct)}`
+        `- 持仓收益轨迹：持有约 ${holdingPath.holdingDays} 个交易日，持仓期最高收益率 ${signed(holdingPath.peakPnlPct)}（${holdingPath.peakDate ?? '--'}），当前 ${signed(holdingPath.currentPnlPct)}，${ddText}${thresholdText}`
       )
     }
   } else {
@@ -342,8 +287,8 @@ export interface PromptInput {
   fundTarget: FundTarget | null
   /** 持仓期收益轨迹（移动止盈/止损依据；无持仓或无法计算时为 null） */
   holdingPath?: HoldingPath | null
-  /** 止盈/止损阈值（与配置一致；不传用默认） */
-  policy?: Pick<PromptPolicy, 'takeProfitPct' | 'stopLossPct'>
+  /** 止盈/止损阈值（与配置一致；传 null 表示该策略不展示规则阈值） */
+  policy?: Pick<PromptPolicy, 'takeProfitPct' | 'stopLossPct'> | null
   timeCtx: string
   estimate: EstPoint[]
   metricsBlock: string | null
@@ -445,6 +390,8 @@ export interface AnalyzeContext {
   takeProfitPct?: number
   /** 止损线 %（来自 config.alerts.stopLossPct；0/未传用默认） */
   stopLossPct?: number
+  /** 本次分析使用的策略（默认 rule；多策略由 analyzeFundWithStrategies 逐策略调用） */
+  strategy?: StrategyId
 }
 
 /**
@@ -609,9 +556,13 @@ export async function analyzeFund(
   // 组合上下文：单基金判断看不到"和已有基金是不是同一批股票"，这里补上
   const portfolioBlock = await loadPortfolioContext(pool, userId, code)
 
-  // 规则引擎参考分：开关开启时计算并注入 prompt（作为交叉验证的一路参考信号，不构成独立依据）
+  const strategy: StrategyId = ctx.strategy ?? 'rule'
+  const strategyDef = getStrategy(strategy)
+  const meta = strategyDef.meta
+
+  // 规则引擎参考分：是否注入由策略自身声明（自主类策略不喂规则分，避免锚定）
   let ruleBlock: string | null = null
-  if (ctx.rulesInLLM !== false) {
+  if (strategyDef.includeRuleBlock && ctx.rulesInLLM !== false) {
     try {
       const { computeRuleScore, formatRuleBlock } = await import('../scorer/ruleScore')
       const rs = await computeRuleScore(pool, aiFundPool, code)
@@ -647,7 +598,8 @@ export async function analyzeFund(
     capital,
     fundTarget,
     holdingPath,
-    policy,
+    // 是否展示规则止盈/止损阈值由策略声明：自主类策略不展示，避免被规则锚定
+    policy: strategyDef.includePolicyThresholds ? policy : null,
     timeCtx,
     estimate,
     metricsBlock,
@@ -657,25 +609,52 @@ export async function analyzeFund(
   })
   const raw = await chatComplete(
     [
-      { role: 'system', content: buildSystemPrompt(policy) },
+      { role: 'system', content: strategyDef.systemPrompt(policy) },
       { role: 'user', content: userPrompt }
     ],
-    // temperature=0：实测同一份数据、同一个 prompt 重复 3 次，0.3 会出现 hold/add/hold 混合（采样噪声），
+    // 规则策略 temperature=0：实测同一份数据、同一个 prompt 重复 3 次，0.3 会出现 hold/add/hold 混合（采样噪声），
     // 而 0 时 8/8 基金结果完全可复现（scripts/ab-prompt-compare.mjs --repeat 3 --temp 0）。
-    // 建议类调用要的是可复现，不是多样性。
+    // 自主策略 temperature=0.7：允许模型独立发挥，不追求与规则策略可复现。
     // maxTokens：已请求关闭思考（thinking.disabled）；若某些中转源忽略该参数，reasoning 仍会占用额度，
-    // 2000 留作长文分析 + 少量思考的余量，避免 content 被截空
-    { temperature: 0, maxTokens: 2000 }
+    // 留出长文分析 + 少量思考的余量，避免 content 被截空。
+    { temperature: meta.temperature, maxTokens: meta.maxTokens }
   )
   const parsed = parseAdvice(raw)
   if (!parsed) {
-    console.error(`[analyze] ${code} LLM 输出解析失败: ${raw.slice(0, 200)}`)
+    console.error(`[analyze] ${code} [${meta.name}] LLM 输出解析失败: ${raw.slice(0, 200)}`)
     return null
   }
   console.log(
-    `[analyze] ${code} ${basic.name} → ${parsed.action}（置信 ${parsed.confidence}）: ${parsed.reason.slice(0, 60)}`
+    `[analyze] ${code} ${basic.name} [${meta.name}] → ${parsed.action}（置信 ${parsed.confidence}）: ${parsed.reason.slice(0, 60)}`
   )
-  return parsed
+  return { ...parsed, strategy }
+}
+
+/**
+ * 多策略分析：按所选策略依次跑同一只基金（每个策略一次独立 LLM 调用）。
+ * 任一策略失败不影响其他策略；全部失败返回空 advices 与 errors。
+ */
+export async function analyzeFundWithStrategies(
+  ctx: AnalyzeContext,
+  code: string,
+  cost: number | null,
+  userId: number,
+  strategies: unknown
+): Promise<MultiAnalyzeResult> {
+  const list = normalizeStrategies(strategies)
+  const out: MultiAnalyzeResult = { advices: [], errors: [] }
+  for (const s of list) {
+    try {
+      const r = await analyzeFund({ ...ctx, strategy: s }, code, cost, userId)
+      if (r) out.advices.push(r)
+      else out.errors.push({ strategy: s, error: '未产出建议（未配置 Key / 数据不足 / 解析失败）' })
+    } catch (e) {
+      const msg = (e as Error).message
+      console.error(`[analyze] ${code} [${strategyMeta(s).name}] 异常: ${msg}`)
+      out.errors.push({ strategy: s, error: msg })
+    }
+  }
+  return out
 }
 
 /** 写 ds_advice（含原始响应留痕）；返回是否新插入。userId：建议归属用户（多用户 M9） */
@@ -687,8 +666,8 @@ export async function saveAdvice(
   userId = 1
 ): Promise<boolean> {
   const res = await pool.query(
-    `INSERT INTO ds_advice (fund_code, trade_date, action, reason, confidence, suggested_pct, response_raw, user_id, created_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())`,
+    `INSERT INTO ds_advice (fund_code, trade_date, action, reason, confidence, suggested_pct, response_raw, user_id, strategy, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())`,
     [
       code,
       tradeDate,
@@ -696,8 +675,9 @@ export async function saveAdvice(
       r.reason,
       r.confidence,
       r.suggestedPct,
-      JSON.stringify({ raw: r.raw }),
-      userId
+      JSON.stringify({ raw: r.raw, strategy: r.strategy }),
+      userId,
+      r.strategy ?? 'rule'
     ]
   )
   return (res.rowCount ?? 0) > 0

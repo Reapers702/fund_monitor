@@ -13,6 +13,8 @@ export interface ReviewAdviceInput {
   tradeDate: string // YYYY-MM-DD
   action: string // add / reduce / hold
   confidence: number | null
+  /** 策略标识（rule / autonomous；老数据/未传按 rule 处理） */
+  strategy?: string
 }
 
 export interface ReviewNavPoint {
@@ -36,6 +38,7 @@ export interface AdviceReviewItem {
   tradeDate: string
   action: string
   confidence: number | null
+  strategy: string
   entryDate: string | null // 入场交易日（建议日之后第一个有净值的交易日）
   entryNav: number | null
   returns: (number | null)[] // 与 horizons 对齐的后续涨跌 %
@@ -99,6 +102,7 @@ export function evaluateAdviceReviews(
         tradeDate: a.tradeDate,
         action: a.action,
         confidence: a.confidence,
+        strategy: a.strategy ?? 'rule',
         entryDate: null,
         entryNav: null,
         returns: horizons.map(() => null),
@@ -124,6 +128,7 @@ export function evaluateAdviceReviews(
       tradeDate: a.tradeDate,
       action: a.action,
       confidence: a.confidence,
+      strategy: a.strategy ?? 'rule',
       entryDate: entry.date,
       entryNav: entry.nav,
       returns,

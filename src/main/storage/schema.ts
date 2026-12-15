@@ -102,6 +102,7 @@ export const SCHEMA_STATEMENTS: string[] = [
       reason        TEXT,
       confidence    NUMERIC(4,2),
       response_raw  JSONB,
+      strategy      VARCHAR(16) NOT NULL DEFAULT 'rule',
       created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
   )`,
   `CREATE INDEX IF NOT EXISTS idx_advice ON ds_advice (fund_code, trade_date DESC)`,
@@ -206,6 +207,9 @@ export const MIGRATION_STATEMENTS: string[] = [
   `UPDATE ds_advice SET user_id = 1 WHERE user_id IS NULL`,
   // AI 建议附带"建议仓位占组合比例 %"（可选字段：老记录/模型未给出时为 NULL）
   `ALTER TABLE ds_advice ADD COLUMN IF NOT EXISTS suggested_pct NUMERIC(6,2)`,
+  // 多策略：建议归属哪个策略（rule=规则主导 / autonomous=自主判断；存量记录归 rule）
+  `ALTER TABLE ds_advice ADD COLUMN IF NOT EXISTS strategy VARCHAR(16) NOT NULL DEFAULT 'rule'`,
+  `CREATE INDEX IF NOT EXISTS idx_advice_strategy ON ds_advice (fund_code, trade_date DESC, strategy)`,
 
   // 个股日K 加"行来源"：区分官方日K（kline）与盘中实时价快照（quote）。
   // 存量行留 NULL（来源不可考）→ 补拉官方日K 时会被校正覆盖，历史脏行随之自愈。
