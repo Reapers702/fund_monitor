@@ -58,7 +58,11 @@ function notifyDone(t: TaskProgress | null, label: string): void {
   if (!t?.finishedAt || notified.has(t.finishedAt)) return
   notified.add(t.finishedAt)
   if (t.state === 'error') message.error(`${label}失败: ${t.error ?? '未知错误'}`)
-  else if (t.state === 'done') message.success(t.summary ?? `${label}完成`)
+  else if (t.state === 'done') {
+    message.success(t.summary ?? `${label}完成`)
+    // 后台任务（含调度器自动触发的 AI 分析）完成后刷新卡片，不必手动再点一次
+    void load()
+  }
 }
 watch(quotesTask, (t) => notifyDone(t, '行情刷新'))
 watch(analyzeTask, (t) => notifyDone(t, 'AI 分析'))

@@ -10,6 +10,7 @@ import { notifyAdviceBatch } from './notifier'
 import { beginTask, failTask, finishTask, taskStep, taskTick } from './tasks'
 import { sleep } from './utils'
 import type { Pool } from 'pg'
+import type { PortfolioAnalysis } from './portfolio/portfolio'
 
 export interface AnalyzeItemResult {
   code: string
@@ -48,7 +49,9 @@ async function analyzeOne(
   rulesInLLM: boolean,
   takeProfitPct: number,
   stopLossPct: number,
-  strategies: StrategyId[]
+  strategies: StrategyId[],
+  portfolioCache?: Map<number, Promise<PortfolioAnalysis | null>>,
+  poolRankingCache?: Map<number, Promise<string | null>>
 ): Promise<{
   done: boolean
   notified: boolean
@@ -63,7 +66,15 @@ async function analyzeOne(
     let out: Awaited<ReturnType<typeof analyzeFundWithStrategies>> = { advices: [], errors: [] }
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       out = await analyzeFundWithStrategies(
-        { pool, aiFundPool, rulesInLLM, takeProfitPct, stopLossPct },
+        {
+          pool,
+          aiFundPool,
+          rulesInLLM,
+          takeProfitPct,
+          stopLossPct,
+          portfolioCache,
+          poolRankingCache
+        },
         code,
         null,
         userId,
@@ -74,7 +85,9 @@ async function analyzeOne(
       const busy = out.errors.some((e) => /503|SERVICE_BUSY|429/.test(e.error))
       if (attempt < maxAttempts - 1 && busy) {
         const delay = 3000 * 2 ** attempt
-        console.warn(`[analyze] ${code} 服务繁忙，${delay / 1000}s 后重试（${attempt + 1}/${maxAttempts - 1}）`)
+        console.warn(
+          `[analyze] ${code} 服务繁忙，${delay / 1000}s 后重试（${attempt + 1}/${maxAttempts - 1}）`
+        )
         await sleep(delay)
         continue
       }
@@ -114,7 +127,11 @@ async function analyzeOne(
 /** 核心：串行分析所有用户各自的自选基金（建议基于各用户持仓，多用户 M9）。不负责连接池生命周期。
  *  skipAnalyzedToday：跳过 trade_date=今日 已有建议记录的基金（scheduler 自动触发用，当日只跑一次；
  *  手动触发（GUI/CLI）传默认 false，保证"想再分析就再分析"）。 */
-export async function runAnalyzeAllCore(pool: Pool, aiFundPool: Pool, skipAnalyzedToday = false): Promise<AnalyzeAllResult> {
+export async function runAnalyzeAllCore(
+  pool: Pool,
+  aiFundPool: Pool,
+  skipAnalyzedToday = false
+): Promise<AnalyzeAllResult> {
   const cfg = loadConfig()
   const rulesInLLM = cfg.analyzer.rulesInLLM
   const takeProfitPct = cfg.alerts.takeProfitPct
@@ -161,6 +178,9 @@ export async function runAnalyzeAllCore(pool: Pool, aiFundPool: Pool, skipAnalyz
 
   // 单飞：已有分析任务在跑则抛 TaskBusyError（防重复点击，也防与调度器自动分析撞车）
   beginTask('analyzeAll', targets.length, 'AI 分析')
+  // 同一批分析里每个用户的组合上下文只算一次，逐基金复用（原实现每只基金×每个策略各算一遍）
+  const portfolioCache = new Map<number, Promise<PortfolioAnalysis | null>>()
+  const poolRankingCache = new Map<number, Promise<string | null>>()
   const result: AnalyzeAllResult = { total: 0, done: 0, notified: 0, items: [] }
   try {
     for (const t of targets) {
@@ -174,7 +194,9 @@ export async function runAnalyzeAllCore(pool: Pool, aiFundPool: Pool, skipAnalyz
         rulesInLLM,
         takeProfitPct,
         stopLossPct,
-        t.strategies
+        t.strategies,
+        portfolioCache,
+        poolRankingCache
       )
       if (out.done) result.done++
       if (out.notified) result.notified++
@@ -186,7 +208,10 @@ export async function runAnalyzeAllCore(pool: Pool, aiFundPool: Pool, skipAnalyz
       taskStep('analyzeAll', `${t.code} ${t.name} ${summary}`)
       taskTick('analyzeAll', t.name)
     }
-    finishTask('analyzeAll', `AI 分析完成：${result.done}/${result.total} 只成功，${result.notified} 条通知`)
+    finishTask(
+      'analyzeAll',
+      `AI 分析完成：${result.done}/${result.total} 只成功，${result.notified} 条通知`
+    )
     return result
   } catch (e) {
     failTask('analyzeAll', (e as Error).message)
@@ -203,7 +228,12 @@ function adviceText(action?: string): string {
 }
 
 /** 单只基金核心：供 --analyze <code> 使用（默认归 guanxin 用户），返回结构化结果 */
-export async function runAnalyzeOneCore(pool: Pool, aiFundPool: Pool, code: string, name: string): Promise<AnalyzeItemResult> {
+export async function runAnalyzeOneCore(
+  pool: Pool,
+  aiFundPool: Pool,
+  code: string,
+  name: string
+): Promise<AnalyzeItemResult> {
   const cfg = loadConfig()
   const out = await analyzeOne(
     pool,
@@ -275,6 +305,8 @@ export async function runAnalyzeOne(code: string): Promise<number> {
   const out = await runAnalyzeOneCore(pool, aiFundPool, code, fund.rows[0].fund_name)
   await aiFundPool.end().catch(() => {})
   await pool.end()
-  console.log(`[analyze] 完成：${out.done ? '已写入 ds_advice' : '跳过'}${out.notified ? '（已通知）' : ''}`)
+  console.log(
+    `[analyze] 完成：${out.done ? '已写入 ds_advice' : '跳过'}${out.notified ? '（已通知）' : ''}`
+  )
   return out.done ? 0 : 2
 }

@@ -2,20 +2,23 @@
 // analyze.ts / config / UI 只通过这里取策略元数据与运行时实现，不直接依赖具体策略文件。
 import { ruleStrategy } from './rule'
 import { autonomousStrategy } from './autonomous'
+import { trendStrategy } from './trend'
 import type { StrategyId, StrategyMeta, StrategyRuntime } from './types'
 
 export * from './types'
 export { RULE_SYSTEM_PROMPT, buildRuleSystemPrompt, ruleStrategy } from './rule'
 export { AUTONOMOUS_SYSTEM_PROMPT, autonomousStrategy } from './autonomous'
+export { TREND_SYSTEM_PROMPT, trendStrategy } from './trend'
 
 /** 注册表：Record<StrategyId, ...> 保证新增 StrategyId 后忘注册会编译报错 */
 const REGISTRY: Record<StrategyId, StrategyRuntime> = {
   rule: ruleStrategy,
-  autonomous: autonomousStrategy
+  autonomous: autonomousStrategy,
+  trend: trendStrategy
 }
 
 /** 展示/执行顺序 */
-const ORDER: StrategyId[] = ['rule', 'autonomous']
+const ORDER: StrategyId[] = ['rule', 'autonomous', 'trend']
 
 export const STRATEGY_LIST: StrategyMeta[] = ORDER.map((id) => REGISTRY[id].meta)
 export const DEFAULT_STRATEGIES: StrategyId[] = ['rule']

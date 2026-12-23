@@ -184,7 +184,17 @@ export const SCHEMA_STATEMENTS: string[] = [
       created_at     TIMESTAMPTZ  NOT NULL DEFAULT now(),
       CONSTRAINT uq_index_val UNIQUE (index_code, trade_date, source)
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_index_val ON index_valuation (index_code, trade_date DESC)`
+  `CREATE INDEX IF NOT EXISTS idx_index_val ON index_valuation (index_code, trade_date DESC)`,
+
+  // AI 组合全局配置建议（未来 2~4 周目标权重；按用户/日期留痕）
+  `CREATE TABLE IF NOT EXISTS portfolio_plan (
+      id         BIGSERIAL PRIMARY KEY,
+      user_id    INT NOT NULL,
+      trade_date DATE NOT NULL,
+      plan       JSONB NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_portfolio_plan ON portfolio_plan (user_id, created_at DESC)`
 ]
 
 // 单用户 → 多用户迁移（幂等，仅对已有旧库生效；新库直接走 SCHEMA_STATEMENTS 新结构）：

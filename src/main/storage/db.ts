@@ -34,6 +34,63 @@ function createPoolFrom(pg: PgConfig): Pool {
   return pool
 }
 
+// ---------- 进程级共享连接池（IPC / 调度器复用） ----------
+// 原先每个 IPC handler、每 30s scheduler tick 都 createPool + pool.end：远端库下每次都要
+// 重新 TCP/TLS 握手，PositionView 逐只基金拉明细时更是串行建池 N 次。这里按连接参数
+// 缓存长生命周期池；参数变化（理论上仅外部改 config.json）时换新池并异步关闭旧池。
+// CLI 入口仍然用 createPool() 自行管理生命周期，互不影响。
+
+interface SharedPoolHolder {
+  key: string
+  pool: Pool
+}
+
+let sharedMain: SharedPoolHolder | null = null
+let sharedAiFund: SharedPoolHolder | null = null
+
+function pgKey(pg: PgConfig): string {
+  return JSON.stringify([pg.user, pg.password, pg.host, pg.port, pg.db, pg.sslmode ?? 'disable'])
+}
+
+function getShared(
+  holder: SharedPoolHolder | null,
+  pg: PgConfig
+): { holder: SharedPoolHolder; old: Pool | null } {
+  const key = pgKey(pg)
+  if (holder && holder.key === key) return { holder, old: null }
+  const pool = createPoolFrom(pg)
+  return { holder: { key, pool }, old: holder?.pool ?? null }
+}
+
+/** 主库共享池（供 IPC / 调度器复用；调用方不要 pool.end()） */
+export function getSharedPool(cfg: AppConfig): Pool {
+  const next = getShared(sharedMain, cfg.pg)
+  if (next.holder !== sharedMain) {
+    sharedMain = next.holder
+    if (next.old) void next.old.end().catch(() => {})
+  }
+  return sharedMain.pool
+}
+
+/** 新闻只读库共享池（供 IPC / 调度器复用；调用方不要 pool.end()） */
+export function getSharedAiFundPool(cfg: AppConfig): Pool {
+  const next = getShared(sharedAiFund, cfg.aiFund)
+  if (next.holder !== sharedAiFund) {
+    sharedAiFund = next.holder
+    if (next.old) void next.old.end().catch(() => {})
+  }
+  return sharedAiFund.pool
+}
+
+/** 退出前关闭共享池（index.ts before-quit 调用） */
+export async function closeSharedPools(): Promise<void> {
+  const main = sharedMain
+  const news = sharedAiFund
+  sharedMain = null
+  sharedAiFund = null
+  await Promise.all([main?.pool.end().catch(() => {}), news?.pool.end().catch(() => {})])
+}
+
 /**
  * 连接被服务端/网络中断时的兜底监听（必须在池创建时就挂上）。
  *

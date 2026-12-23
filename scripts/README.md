@@ -123,6 +123,20 @@ node scripts/manage-watchlist.mjs enable 001550
 
 ---
 
+## replay-prompt.mjs —— 历史逐日回放与 prompt 实验
+
+用 `point-in-time` 数据（截至 T 收盘）驱动 AI 组合配置，模拟 T+1 收盘成交并计入 C 类 7 天内 1.5% 赎回费，对比不同 prompt / 交互方式在历史窗口上的收益、回撤、换手与费用。**只读数据库**，不写业务表；LLM 结果缓存在 `.tmp-ab/replay/`；默认读取应用真实 `config.json` 的模型/连库配置（缺失回退 `.env`）。
+
+```bash
+node scripts/replay-prompt.mjs --start 2026-10-13 --end 2026-11-27 --variants v0,v1,v2,v4,v6,v7,v8
+node scripts/replay-prompt.mjs --start 2026-09-01 --end 2026-10-12 --variants v4 --tag oos
+node scripts/replay-prompt.mjs --start 2026-10-13 --end 2026-11-27 --variants det:top2:r20:trend
+```
+
+- 变体：`v0` 通用基线 / `v1` 趋势风控 / `v2` 强势动量轮动 / `v2n` 无新闻消融 / `v3` 估值+趋势 / `v4` 周频稳定 / `v6` 新闻风控 / `v7` 趋势候选+AI风险审查（约束交互） / `v8` 双周月度低换手；`det:<k>:<r20|r60>[:trend]` 为确定性动量基线
+- 评估网格：从同一份每日决策派生「调仓频率（每日/3日/每周/双周/月频）× 趋势闸门/市场状态闸门 × 7 天锁定」，并打印各调仓相位均值（避免只挑最优相位过拟合）
+- 结论摘要：日频调仓会被 C 类短期赎回费吃掉 5~8% 收益；**双周/月度调仓 + 趋势选基/现金防守**在两段历史窗口均跑赢等权持有并显著降低回撤；新闻对结果影响不稳定（`v2n` 与 `v2` 互有胜负），仅宜作风险否决而非追涨依据
+
 ## ensure-db.js —— 创建数据库
 
 ```bash

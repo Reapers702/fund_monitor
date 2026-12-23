@@ -15,7 +15,7 @@ import { initLogger, logInfo, logWarn, logError } from './logger'
 import { destroyBrowserChannel } from './crawler/pageFetcher'
 import { initUser, ensureDefaultUser } from './user'
 import { loadConfig } from './config'
-import { createPool, ensureSchema } from './storage/db'
+import { getSharedPool, ensureSchema, closeSharedPools } from './storage/db'
 import { redirectUserData } from './userData'
 
 // ── 主进程级错误兜底（必须在任何可能抛错的动作之前注册） ─────────────────────────
@@ -33,7 +33,9 @@ process.on('uncaughtException', (err) => logMainProcessError('uncaught', err))
 process.on('unhandledRejection', (reason) => {
   logMainProcessError('unhandled', reason instanceof Error ? reason : new Error(String(reason)))
 })
-logInfo('[guard] 主进程错误兜底已安装：未捕获异常/未处理拒绝只记日志，不再弹「Uncaught Exception」模态框')
+logInfo(
+  '[guard] 主进程错误兜底已安装：未捕获异常/未处理拒绝只记日志，不再弹「Uncaught Exception」模态框'
+)
 
 // 启动最早：userData 重定向到英文目录 fund_monitor（默认是中文 productName 目录），并迁移旧 config/logs。
 // 必须先于 config.ts configPath / logger.ts initLogger 对 userData 的读取。
@@ -65,7 +67,13 @@ function createWindow(): BrowserWindow {
   })
 
   mainWindow.webContents.setWindowOpenHandler((details) => {
-    shell.openExternal(details.url)
+    // 只允许 http/https 外链，避免 file:// 或 javascript: 等协议被交给系统打开
+    try {
+      const u = new URL(details.url)
+      if (u.protocol === 'http:' || u.protocol === 'https:') void shell.openExternal(details.url)
+    } catch {
+      /* 非法 URL 直接忽略 */
+    }
     return { action: 'deny' }
   })
 
@@ -129,7 +137,11 @@ if (process.argv.includes('--check')) {
   app.whenReady().then(async () => {
     let codesOverride: string[] | undefined
     const cIdx = process.argv.indexOf('--codes')
-    if (cIdx >= 0 && process.argv[cIdx + 1]) codesOverride = process.argv[cIdx + 1].split(',').map((s) => s.trim()).filter(Boolean)
+    if (cIdx >= 0 && process.argv[cIdx + 1])
+      codesOverride = process.argv[cIdx + 1]
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
     const dIdx = process.argv.indexOf('--days')
     const days = dIdx >= 0 ? Number(process.argv[dIdx + 1]) || 5 : 5
     const rIdx = process.argv.indexOf('--range')
@@ -143,7 +155,11 @@ if (process.argv.includes('--check')) {
     const { runRulesBacktest } = await import('./rulesBacktest')
     let codesOverride: string[] | undefined
     const cIdx = process.argv.indexOf('--codes')
-    if (cIdx >= 0 && process.argv[cIdx + 1]) codesOverride = process.argv[cIdx + 1].split(',').map((s) => s.trim()).filter(Boolean)
+    if (cIdx >= 0 && process.argv[cIdx + 1])
+      codesOverride = process.argv[cIdx + 1]
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
     const dIdx = process.argv.indexOf('--days')
     const days = dIdx >= 0 ? Number(process.argv[dIdx + 1]) || 30 : 30
     const rIdx = process.argv.indexOf('--range')
@@ -157,7 +173,11 @@ if (process.argv.includes('--check')) {
     const { runRotateBacktest } = await import('./rotateBacktest')
     let codesOverride: string[] | undefined
     const cIdx = process.argv.indexOf('--codes')
-    if (cIdx >= 0 && process.argv[cIdx + 1]) codesOverride = process.argv[cIdx + 1].split(',').map((s) => s.trim()).filter(Boolean)
+    if (cIdx >= 0 && process.argv[cIdx + 1])
+      codesOverride = process.argv[cIdx + 1]
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
     const dIdx = process.argv.indexOf('--days')
     const days = dIdx >= 0 ? Number(process.argv[dIdx + 1]) || 40 : 40
     const rIdx = process.argv.indexOf('--range')
@@ -173,14 +193,23 @@ if (process.argv.includes('--check')) {
     const { runSimBacktest } = await import('./simBacktest')
     let codes: string[] = []
     const cIdx = process.argv.indexOf('--codes')
-    if (cIdx >= 0 && process.argv[cIdx + 1]) codes = process.argv[cIdx + 1].split(',').map((s) => s.trim()).filter(Boolean)
+    if (cIdx >= 0 && process.argv[cIdx + 1])
+      codes = process.argv[cIdx + 1]
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
     const rIdx = process.argv.indexOf('--range')
     const range = rIdx >= 0 ? Number(process.argv[rIdx + 1]) || 500 : 500
     const capIdx = process.argv.indexOf('--capital')
     const capital = capIdx >= 0 ? Number(process.argv[capIdx + 1]) || 100000 : 100000
     const sIdx = process.argv.indexOf('--step')
     const dIdx = process.argv.indexOf('--days')
-    const step = (sIdx >= 0 ? Number(process.argv[sIdx + 1]) : dIdx >= 0 ? Number(process.argv[dIdx + 1]) : 0) || 5
+    const step =
+      (sIdx >= 0
+        ? Number(process.argv[sIdx + 1])
+        : dIdx >= 0
+          ? Number(process.argv[dIdx + 1])
+          : 0) || 5
     const aIdx = process.argv.indexOf('--add')
     const addPct = aIdx >= 0 ? Number(process.argv[aIdx + 1]) : 0.2
     const rpIdx = process.argv.indexOf('--reduce')
@@ -193,7 +222,20 @@ if (process.argv.includes('--check')) {
     const feeBuy = fbIdx >= 0 ? Number(process.argv[fbIdx + 1]) : 0.0015
     const fsIdx = process.argv.indexOf('--fee-sell')
     const feeSell = fsIdx >= 0 ? Number(process.argv[fsIdx + 1]) : 0.005
-    app.exit(await runSimBacktest({ codes, capital: capital < 0 ? 100000 : capital, rangeDays: range, step, addPct, reducePct, addThresh, reduceThresh, feeBuy, feeSell }))
+    app.exit(
+      await runSimBacktest({
+        codes,
+        capital: capital < 0 ? 100000 : capital,
+        rangeDays: range,
+        step,
+        addPct,
+        reducePct,
+        addThresh,
+        reduceThresh,
+        feeBuy,
+        feeSell
+      })
+    )
   })
 } else if (process.argv.includes('--valuation')) {
   // 指数估值分位（价值因子）：electron . --valuation [--codes ...]
@@ -202,105 +244,122 @@ if (process.argv.includes('--check')) {
     const { runIndexValuation } = await import('./crawler/indexValuation')
     let codesOverride: string[] | undefined
     const cIdx = process.argv.indexOf('--codes')
-    if (cIdx >= 0 && process.argv[cIdx + 1]) codesOverride = process.argv[cIdx + 1].split(',').map((s) => s.trim()).filter(Boolean)
+    if (cIdx >= 0 && process.argv[cIdx + 1])
+      codesOverride = process.argv[cIdx + 1]
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
     app.exit(await runIndexValuation(codesOverride))
   })
 } else {
-  // This method will be called when Electron has finished
-  // initialization and is ready to create browser windows.
-  // Some APIs can only be used after this event occurs.
-  app.whenReady().then(() => {
-    // Set app user model id for windows
-    electronApp.setAppUserModelId('top.reapers.fundmonitor')
-
-    // 文件日志（userData/logs，按日滚动）。传入目录而非让 logger 依赖 electron，
-    // 使 httpClient 等抓取层模块也能安全记录日志（单测 import 时不会拉起 electron）
-    initLogger(app.getPath('userData'))
-    logInfo(`应用启动（版本 ${app.getVersion()}）`)
-    // 恢复上次使用的用户（多用户 M9）
-    initUser()
-    // 启动即建表 + 确保默认用户 guanxin 存在（后续 IPC 依赖表结构）
-    ;(async () => {
-      try {
-        const pool = createPool(loadConfig())
-        await ensureSchema(pool)
-        await ensureDefaultUser(pool)
-        await pool.end().catch(() => {})
-      } catch (e) {
-        logWarn(`[startup] 建表/默认用户失败（后续 IPC 会重试）: ${(e as Error).message}`)
-      }
-    })()
-
-    // Default open or close DevTools by F12 in development
-    // and ignore CommandOrControl + R in production.
-    // see https://github.com/alex8088/electron-toolkit/tree/master/packages/utils
-    app.on('browser-window-created', (_, window) => {
-      optimizer.watchWindowShortcuts(window)
-    })
-
-    const win = createWindow()
-    // 注册全部 IPC 处理器（app:ping / app:getAppInfo，业务模块后续在此扩展）
-    registerIpcHandlers(win)
-
-    // 托盘常驻（Windows/Linux）：关窗最小化到托盘，后台调度器继续运行；托盘菜单"退出"才是真正退出
-    // macOS 走系统 Dock（不建托盘），"显示主窗口"由 activate 事件处理
-    let tray: Tray | null = null
-    let isQuitting = false
-    if (process.platform !== 'darwin') {
-      const trayIcon = nativeImage.createFromPath(icon).resize({ width: 16, height: 16 })
-      tray = new Tray(trayIcon)
-      tray.setToolTip('基金监控与 AI 推荐系统')
-      const showWin = (): void => {
+  // 单实例锁：托盘常驻应用多开会起两套调度器（重复抓取/重复通知）
+  if (!app.requestSingleInstanceLock()) {
+    app.quit()
+  } else {
+    app.on('second-instance', () => {
+      const win = BrowserWindow.getAllWindows()[0]
+      if (win) {
+        if (win.isMinimized()) win.restore()
         win.show()
         win.focus()
       }
-      tray.on('click', showWin) // Windows 单击托盘图标显示窗口
-      tray.setContextMenu(
-        Menu.buildFromTemplate([
-          { label: '显示主窗口', click: showWin },
-          { type: 'separator' },
-          {
-            label: '退出',
-            click: () => {
-              isQuitting = true
-              app.quit()
-            }
-          }
-        ])
-      )
-      // 关闭按钮 → 隐藏到托盘（不退出，采集/AI 分析继续）；真正退出走托盘菜单或 app.quit()
-      win.on('close', (e) => {
-        if (!isQuitting) {
-          e.preventDefault()
-          win.hide()
+    })
+    // This method will be called when Electron has finished
+    // initialization and is ready to create browser windows.
+    // Some APIs can only be used after this event occurs.
+    app.whenReady().then(() => {
+      // Set app user model id for windows
+      electronApp.setAppUserModelId('top.reapers.fundmonitor')
+
+      // 文件日志（userData/logs，按日滚动）。传入目录而非让 logger 依赖 electron，
+      // 使 httpClient 等抓取层模块也能安全记录日志（单测 import 时不会拉起 electron）
+      initLogger(app.getPath('userData'))
+      logInfo(`应用启动（版本 ${app.getVersion()}）`)
+      // 恢复上次使用的用户（多用户 M9）
+      initUser()
+      // 启动即建表 + 确保默认用户 guanxin 存在（后续 IPC 依赖表结构）
+      ;(async () => {
+        try {
+          const pool = getSharedPool(loadConfig())
+          await ensureSchema(pool)
+          await ensureDefaultUser(pool)
+        } catch (e) {
+          logWarn(`[startup] 建表/默认用户失败（后续 IPC 会重试）: ${(e as Error).message}`)
         }
+      })()
+
+      // Default open or close DevTools by F12 in development
+      // and ignore CommandOrControl + R in production.
+      // see https://github.com/alex8088/electron-toolkit/tree/master/packages/utils
+      app.on('browser-window-created', (_, window) => {
+        optimizer.watchWindowShortcuts(window)
       })
-    }
-    app.on('before-quit', () => {
-      isQuitting = true
-      // 关掉浏览器通道的隐藏窗口：它上面可能还有未完成的页面加载，会拖慢退出
-      destroyBrowserChannel()
+
+      const win = createWindow()
+      // 注册全部 IPC 处理器（app:ping / app:getAppInfo，业务模块后续在此扩展）
+      registerIpcHandlers()
+
+      // 托盘常驻（Windows/Linux）：关窗最小化到托盘，后台调度器继续运行；托盘菜单"退出"才是真正退出
+      // macOS 走系统 Dock（不建托盘），"显示主窗口"由 activate 事件处理
+      let tray: Tray | null = null
+      let isQuitting = false
+      if (process.platform !== 'darwin') {
+        const trayIcon = nativeImage.createFromPath(icon).resize({ width: 16, height: 16 })
+        tray = new Tray(trayIcon)
+        tray.setToolTip('基金监控与 AI 推荐系统')
+        const showWin = (): void => {
+          win.show()
+          win.focus()
+        }
+        tray.on('click', showWin) // Windows 单击托盘图标显示窗口
+        tray.setContextMenu(
+          Menu.buildFromTemplate([
+            { label: '显示主窗口', click: showWin },
+            { type: 'separator' },
+            {
+              label: '退出',
+              click: () => {
+                isQuitting = true
+                app.quit()
+              }
+            }
+          ])
+        )
+        // 关闭按钮 → 隐藏到托盘（不退出，采集/AI 分析继续）；真正退出走托盘菜单或 app.quit()
+        win.on('close', (e) => {
+          if (!isQuitting) {
+            e.preventDefault()
+            win.hide()
+          }
+        })
+      }
+      app.on('before-quit', () => {
+        isQuitting = true
+        // 关掉浏览器通道的隐藏窗口：它上面可能还有未完成的页面加载，会拖慢退出
+        destroyBrowserChannel()
+        void closeSharedPools()
+      })
+
+      // 后台调度器：盘中估值采样 / 盘后净值增量 / 收盘后 AI 分析（托盘常驻时也持续运行）
+      startScheduler()
+
+      app.on('activate', function () {
+        // On macOS it's common to re-create a window in the app when the
+        // dock icon is clicked and there are no other windows open.
+        if (BrowserWindow.getAllWindows().length === 0) createWindow()
+      })
     })
 
-    // 后台调度器：盘中估值采样 / 盘后净值增量 / 收盘后 AI 分析（托盘常驻时也持续运行）
-    startScheduler()
-
-    app.on('activate', function () {
-      // On macOS it's common to re-create a window in the app when the
-      // dock icon is clicked and there are no other windows open.
-      if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    // Quit when all windows are closed, except on macOS. There, it's common
+    // for applications and their menu bar to stay active until the user quits
+    // explicitly with Cmd + Q.
+    app.on('window-all-closed', () => {
+      if (process.platform !== 'darwin') {
+        stopScheduler()
+        app.quit()
+      }
     })
-  })
-
-  // Quit when all windows are closed, except on macOS. There, it's common
-  // for applications and their menu bar to stay active until the user quits
-  // explicitly with Cmd + Q.
-  app.on('window-all-closed', () => {
-    stopScheduler()
-    if (process.platform !== 'darwin') {
-      app.quit()
-    }
-  })
+  }
 }
 
 // In this file you can include the rest of your app's specific main process

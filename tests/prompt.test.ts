@@ -140,6 +140,7 @@ function build(
     fundTarget?: FundTarget | null
     holdingPath?: HoldingPath | null
     policy?: { takeProfitPct: number; stopLossPct: number } | null
+    poolRankingBlock?: string | null
   } = {}
 ): string {
   return buildUserPrompt({
@@ -160,11 +161,20 @@ function build(
         ? '量化指标（基于近 400 个交易日净值，年化按 244 交易日）：\n区间收益 +12.00%｜夏普 0.85'
         : opts.metricsBlock,
     portfolioBlock: opts.portfolioBlock === undefined ? null : opts.portfolioBlock,
-    valuationBlock: opts.valuationBlock === undefined ? null : opts.valuationBlock
+    valuationBlock: opts.valuationBlock === undefined ? null : opts.valuationBlock,
+    poolRankingBlock: opts.poolRankingBlock === undefined ? null : opts.poolRankingBlock
   })
 }
 
 describe('buildUserPrompt（提示词组装）', () => {
+  it('池内趋势排名块进入提示词（单基金分析也能看到跨基金相对强弱）', () => {
+    const block = '池内趋势排名（当前用户全部启用自选）: 012414 招商中证白酒指数C｜近20日 +8.00%'
+    const p = build({ poolRankingBlock: block })
+    expect(p).toContain('池内趋势排名')
+    expect(p).toContain('012414 招商中证白酒指数C')
+    expect(build()).not.toContain('池内趋势排名')
+  })
+
   it('量化指标块进入提示词（本次改动的关键闭环）', () => {
     const p = build()
     expect(p).toContain('量化指标')

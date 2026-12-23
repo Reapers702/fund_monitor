@@ -3,6 +3,7 @@
 import { loadConfig } from '../config'
 import { logInfo } from '../logger'
 import { request as httpsRequest } from 'https'
+import { request as httpRequest } from 'http'
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant'
@@ -20,28 +21,40 @@ export function hasDeepseekKey(): boolean {
 }
 
 export class DeepseekError extends Error {
-  constructor(message: string, readonly status?: number) {
+  constructor(
+    message: string,
+    readonly status?: number
+  ) {
     super(message)
     this.name = 'DeepseekError'
   }
 }
 
-/** 原生 https POST（与 httpClient 同栈，避开 Electron 代理网络） */
-function rawPost(url: string, headers: Record<string, string>, body: string, timeoutMs: number): Promise<{ status: number; text: string }> {
+/** 原生 http/https POST（与 httpClient 同栈，避开 Electron 代理网络）；按 baseUrl 协议选择，兼容本地 http 网关 */
+function rawPost(
+  url: string,
+  headers: Record<string, string>,
+  body: string,
+  timeoutMs: number
+): Promise<{ status: number; text: string }> {
   return new Promise((resolve, reject) => {
     const u = new URL(url)
-    const req = httpsRequest(
+    const isHttps = u.protocol !== 'http:'
+    const lib = isHttps ? httpsRequest : httpRequest
+    const req = lib(
       {
         hostname: u.hostname,
-        port: u.port || 443,
-        path: u.pathname,
+        port: u.port || (isHttps ? 443 : 80),
+        path: u.pathname + u.search,
         method: 'POST',
         headers
       },
       (res) => {
         const chunks: Buffer[] = []
         res.on('data', (c: Buffer) => chunks.push(c))
-        res.on('end', () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') }))
+        res.on('end', () =>
+          resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') })
+        )
       }
     )
     req.setTimeout(timeoutMs, () => req.destroy(new Error(`请求超时 ${timeoutMs}ms`)))
@@ -52,7 +65,10 @@ function rawPost(url: string, headers: Record<string, string>, body: string, tim
 }
 
 /** 单轮对话补全，返回文本（baseUrl 以 https://api.deepseek.com 为例，自动补 /chat/completions） */
-export async function chatComplete(messages: ChatMessage[], opts: ChatOptions = {}): Promise<string> {
+export async function chatComplete(
+  messages: ChatMessage[],
+  opts: ChatOptions = {}
+): Promise<string> {
   const cfg = loadConfig()
   if (!cfg.deepseek.apiKey) throw new DeepseekError('未配置 DeepSeek API Key')
   const base = cfg.deepseek.baseUrl.replace(/\/+$/, '')
@@ -102,8 +118,19 @@ export async function chatComplete(messages: ChatMessage[], opts: ChatOptions = 
     })()
     throw new DeepseekError(`DeepSeek HTTP ${status}${detail}`, status)
   }
-  const d = JSON.parse(text) as {
-    choices?: { message?: { content?: string; reasoning_content?: string }; finish_reason?: string }[]
+  let d: {
+    choices?: {
+      message?: { content?: string; reasoning_content?: string }
+      finish_reason?: string
+    }[]
+  }
+  try {
+    d = JSON.parse(text)
+  } catch {
+    throw new DeepseekError(
+      `DeepSeek 响应不是合法 JSON（HTTP ${status}）：${text.slice(0, 200)}`,
+      status
+    )
   }
   const choice = d.choices?.[0]
   const content = choice?.message?.content

@@ -247,17 +247,77 @@ export async function computePosition(
   }
 }
 
-/** 当前用户全部有交易的基金持仓汇总 */
+/** 当前用户全部有交易的基金持仓汇总（批量取交易/名称/最新净值，一次计算） */
 export async function listPositions(pool: Pool, userId: number): Promise<PositionSummary[]> {
-  const r = await pool.query<{ fund_code: string }>(
-    `SELECT DISTINCT fund_code FROM fund_trade WHERE user_id = $1 ORDER BY fund_code`,
+  const tradesRes = await pool.query<{
+    fund_code: string
+    trade_type: string
+    shares: string
+    price: string
+    fee: string
+  }>(
+    `SELECT fund_code, trade_type, shares, price, fee
+     FROM fund_trade WHERE user_id = $1 ORDER BY fund_code, trade_date, id`,
     [userId]
   )
-  const out: PositionSummary[] = []
-  for (const row of r.rows) {
-    out.push(await computePosition(pool, userId, row.fund_code))
+  if (tradesRes.rows.length === 0) return []
+  const byFund = new Map<
+    string,
+    { tradeType: 'buy' | 'sell'; shares: number; price: number; fee: number }[]
+  >()
+  for (const row of tradesRes.rows) {
+    const arr = byFund.get(row.fund_code) ?? []
+    arr.push({
+      tradeType: row.trade_type as 'buy' | 'sell',
+      shares: Number(row.shares),
+      price: Number(row.price),
+      fee: Number(row.fee)
+    })
+    byFund.set(row.fund_code, arr)
   }
-  return out
+  const codes = [...byFund.keys()].sort()
+  const [namesRes, navRes] = await Promise.all([
+    pool.query<{ fund_code: string; fund_name: string }>(
+      `SELECT fund_code, fund_name FROM fund_basic WHERE fund_code = ANY($1)`,
+      [codes]
+    ),
+    pool.query<{ fund_code: string; dwjz: string | null }>(
+      `SELECT DISTINCT ON (fund_code) fund_code, dwjz
+       FROM fund_nav_daily WHERE fund_code = ANY($1)
+       ORDER BY fund_code, trade_date DESC`,
+      [codes]
+    )
+  ])
+  const nameMap = new Map(namesRes.rows.map((x) => [x.fund_code, x.fund_name]))
+  const navMap = new Map(
+    navRes.rows.map((x) => [x.fund_code, x.dwjz === null ? null : Number(x.dwjz)])
+  )
+
+  return codes.map((fundCode) => {
+    const {
+      shares,
+      avgCost: cost,
+      realizedPnl
+    } = computePositionFromTrades(byFund.get(fundCode) ?? [])
+    const latestNav = navMap.get(fundCode) ?? null
+    const marketValue = shares > 0 && latestNav !== null ? shares * latestNav : null
+    const totalCost = shares > 0 ? shares * cost : 0
+    const floatingPnl = marketValue !== null ? marketValue - totalCost : null
+    const pnlPct =
+      marketValue !== null && totalCost > 0 ? ((marketValue - totalCost) / totalCost) * 100 : null
+    return {
+      fundCode,
+      fundName: nameMap.get(fundCode) ?? null,
+      shares: round2(shares),
+      avgCost: shares > 0 ? round4(cost) : null,
+      totalCost: round2(totalCost),
+      realizedPnl: round2(realizedPnl),
+      latestNav,
+      marketValue: marketValue !== null ? round2(marketValue) : null,
+      floatingPnl: floatingPnl !== null ? round2(floatingPnl) : null,
+      pnlPct: pnlPct !== null ? round2(pnlPct) : null
+    }
+  })
 }
 
 /** 录入一笔交易（买入/卖出） */

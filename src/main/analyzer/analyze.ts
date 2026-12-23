@@ -16,7 +16,7 @@ import {
   latestHoldingsBatch,
   navSeriesBatch
 } from '../storage/queries'
-import type { EstPoint, NavPoint, HoldingWithStock } from '../storage/queries'
+import type { EstPoint, NavPoint, HoldingWithStock, FundBasicRow } from '../storage/queries'
 import { recentNewsForFunds } from '../news/reader'
 import {
   computePosition,
@@ -26,13 +26,9 @@ import {
   listTrades,
   computeHoldingPath
 } from '../position/position'
-import type {
-  PositionSummary,
-  CapitalSummary,
-  FundTarget,
-  HoldingPath
-} from '../position/position'
+import type { PositionSummary, CapitalSummary, FundTarget, HoldingPath } from '../position/position'
 import { analyzePortfolio, formatPortfolioContext } from '../portfolio/portfolio'
+import type { PortfolioAnalysis } from '../portfolio/portfolio'
 import { createAiFundPool } from '../storage/db'
 import { isIntraday, isAfterClose } from '../scheduler/time'
 import { isTradingDay as isTradingDayCal } from '../scheduler/tradingCalendar'
@@ -297,6 +293,8 @@ export interface PromptInput {
   ruleBlock: string | null
   /** 板块估值分位块（index_valuation 命中该主题指数时才有；null 不拼） */
   valuationBlock: string | null
+  /** 池内趋势排名块（同用户全部启用的自选基金按20日动量排序；null 不拼） */
+  poolRankingBlock?: string | null
 }
 
 /** 拼装 User Prompt（导出供单测：验证指标/组合/持仓/新闻/时点/规则分各块确实进入提示词） */
@@ -317,7 +315,8 @@ export function buildUserPrompt(input: PromptInput): string {
     metricsBlock,
     portfolioBlock,
     ruleBlock,
-    valuationBlock
+    valuationBlock,
+    poolRankingBlock = null
   } = input
   const latestNav = nav[nav.length - 1]
 
@@ -365,7 +364,7 @@ export function buildUserPrompt(input: PromptInput): string {
 基金：${fundName}（${code}）
 净值样本数：${nav.length} 条（区间累计涨跌见下方量化指标的"区间收益"）
 最新净值：${latestNav.nav.toFixed(4)}（${latestNav.date}），当日涨跌 ${latestNav.changePct === null ? '--' : latestNav.changePct.toFixed(2)}%
-${estBlock ? estBlock + '\n' : ''}${metricsBlock ? metricsBlock + '\n' : ''}${valuationBlock ? valuationBlock + '\n' : ''}${ruleBlock ? ruleBlock + '\n' : ''}${portfolioBlock ? portfolioBlock + '\n' : ''}${capitalBlock}
+${estBlock ? estBlock + '\n' : ''}${metricsBlock ? metricsBlock + '\n' : ''}${valuationBlock ? valuationBlock + '\n' : ''}${poolRankingBlock ? poolRankingBlock + '\n' : ''}${ruleBlock ? ruleBlock + '\n' : ''}${portfolioBlock ? portfolioBlock + '\n' : ''}${capitalBlock}
 
 近 30 日净值：
 ${navLines}
@@ -392,71 +391,168 @@ export interface AnalyzeContext {
   stopLossPct?: number
   /** 本次分析使用的策略（默认 rule；多策略由 analyzeFundWithStrategies 逐策略调用） */
   strategy?: StrategyId
+  /** 批量分析（analyze-all）共享：每个用户的组合上下文只算一次，避免逐基金×逐策略重复查库 */
+  portfolioCache?: Map<number, Promise<PortfolioAnalysis | null>>
+  /** 批量分析共享：池内趋势排名每用户只算一次 */
+  poolRankingCache?: Map<number, Promise<string | null>>
 }
 
 /**
  * 组合上下文：该基金在用户组合中的位置（与哪些基金重仓重叠 / 相关性高、是否构成组合级集中度）。
  * 只有一只自选基金、或无重叠无相关性时返回 null（不拼空块）。失败不阻断分析。
  */
+async function computePortfolioAnalysis(
+  pool: Pool,
+  userId: number
+): Promise<PortfolioAnalysis | null> {
+  const funds = await listFunds(pool, userId)
+  const active = funds.filter((f) => f.isActive === 1)
+  if (active.length < 2) return null
+  const codes = active.map((f) => f.code)
+  const [holds, navs, positions] = await Promise.all([
+    latestHoldingsBatch(pool, codes),
+    navSeriesBatch(pool, codes, 180),
+    listPositions(pool, userId)
+  ])
+  const mv = new Map(positions.map((p) => [p.fundCode, p.marketValue]))
+  return analyzePortfolio(
+    active.map((f) => ({
+      code: f.code,
+      name: f.name,
+      marketValue: mv.get(f.code) ?? null,
+      holdings: holds.get(f.code) ?? [],
+      nav: navs.get(f.code) ?? []
+    }))
+  )
+}
+
 async function loadPortfolioContext(
   pool: Pool,
   userId: number,
-  code: string
+  code: string,
+  cache?: Map<number, Promise<PortfolioAnalysis | null>>
 ): Promise<string | null> {
   try {
-    const funds = await listFunds(pool, userId)
-    const active = funds.filter((f) => f.isActive === 1)
-    if (active.length < 2) return null
-    const codes = active.map((f) => f.code)
-    const [holds, navs, positions] = await Promise.all([
-      latestHoldingsBatch(pool, codes),
-      navSeriesBatch(pool, codes, 180),
-      listPositions(pool, userId)
-    ])
-    const mv = new Map(positions.map((p) => [p.fundCode, p.marketValue]))
-    const analysis = analyzePortfolio(
-      active.map((f) => ({
-        code: f.code,
-        name: f.name,
-        marketValue: mv.get(f.code) ?? null,
-        holdings: holds.get(f.code) ?? [],
-        nav: navs.get(f.code) ?? []
-      }))
-    )
-    return formatPortfolioContext(analysis, code)
+    let pending = cache?.get(userId)
+    if (!pending) {
+      pending = computePortfolioAnalysis(pool, userId).catch((e) => {
+        cache?.delete(userId) // 失败不缓存，后续基金重试
+        throw e
+      })
+      cache?.set(userId, pending)
+    }
+    const analysis = await pending
+    return analysis ? formatPortfolioContext(analysis, code) : null
   } catch (e) {
     console.warn(`[analyze] ${code} 组合上下文计算失败（忽略继续）: ${(e as Error).message}`)
     return null
   }
 }
 
-/** 单基金 AI 分析主流程；返回 null 表示跳过（未配置 Key / 数据不足 / 解析失败）。
- *  userId：持仓成本按该用户计算（多用户 M9，建议基于各自持仓）；默认 1=guanxin */
-export async function analyzeFund(
+/**
+ * 池内趋势排名（跨基金相对强弱）：同用户全部启用自选按近20日收益降序，附60日收益与20日均线位置。
+ * 让单基金分析也能看到"这只基金在组合里是强势还是弱势"，与组合级趋势轮动保持一致。
+ */
+async function computePoolRanking(pool: Pool, userId: number): Promise<string | null> {
+  const funds = await listFunds(pool, userId)
+  const active = funds.filter((f) => f.isActive === 1)
+  if (active.length < 2) return null
+  const codes = active.map((f) => f.code)
+  const navMap = await navSeriesBatch(pool, codes, 80)
+  const rows = active
+    .map((f) => {
+      const nav = navMap.get(f.code) ?? []
+      const m = computeFundMetrics(nav)
+      return {
+        code: f.code,
+        name: f.name,
+        ret20: m.ret20,
+        ret60: m.ret60,
+        aboveMa20: m.aboveMa20
+      }
+    })
+    .filter((x) => x.ret20 !== null)
+  if (rows.length === 0) return null
+  rows.sort((a, b) => (b.ret20 ?? 0) - (a.ret20 ?? 0))
+  const lines = rows.map((x, i) => {
+    const pct = (v: number | null) => (v === null ? '--' : `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`)
+    return `${i + 1}. ${x.code} ${x.name}｜近20日 ${pct(x.ret20)}｜近60日 ${pct(x.ret60)}｜20日均线${x.aboveMa20 === null ? '--' : x.aboveMa20 ? '之上' : '之下'}`
+  })
+  return `池内趋势排名（当前用户全部启用自选，按近20日收益降序；用于相对强弱对比，不代表必须买第一名）：\n${lines.join('\n')}`
+}
+
+async function loadPoolRanking(
+  pool: Pool,
+  userId: number,
+  cache?: Map<number, Promise<string | null>>
+): Promise<string | null> {
+  try {
+    let pending = cache?.get(userId)
+    if (!pending) {
+      pending = computePoolRanking(pool, userId).catch((e) => {
+        cache?.delete(userId)
+        throw e
+      })
+      cache?.set(userId, pending)
+    }
+    return await pending
+  } catch (e) {
+    console.warn(`[analyze] 池内趋势排名计算失败（忽略继续）: ${(e as Error).message}`)
+    return null
+  }
+}
+
+/** 一只基金的全部上下文数据（不含策略差异）：多策略分析时只取一次，各策略复用 */
+export interface PreparedFundData {
+  code: string
+  basic: FundBasicRow
+  nav: NavPoint[]
+  holdings: { reportDate: string | null; rows: HoldingWithStock[] }
+  estimate: EstPoint[]
+  position: PositionSummary | null
+  capital: CapitalSummary | null
+  fundTarget: FundTarget | null
+  holdingPath: HoldingPath | null
+  news: Awaited<ReturnType<typeof recentNewsForFunds>>
+  timeCtx: string
+  metricsBlock: string | null
+  portfolioBlock: string | null
+  ruleBlock: string | null
+  valuationBlock: string | null
+  poolRankingBlock: string | null
+  policy: Pick<PromptPolicy, 'takeProfitPct' | 'stopLossPct'>
+}
+
+/** 取数 + 组装所有与策略无关的数据块；返回 null 表示跳过（未配置 Key / 数据不足） */
+export async function prepareFundData(
   ctx: AnalyzeContext,
   code: string,
   cost: number | null = null,
-  userId = 1
-): Promise<AnalyzeResult | null> {
+  userId = 1,
+  needRuleBlock = true,
+  needPoolRanking = true
+): Promise<PreparedFundData | null> {
   const { pool, aiFundPool } = ctx
   if (!hasDeepseekKey()) {
     console.warn(`[analyze] ${code} 跳过：未配置 DeepSeek API Key`)
     return null
   }
 
-  const basic = await fundBasic(pool, code)
+  // 基础信息/净值/持仓/估值互不依赖，并行取数
+  const [basic, nav, holdings, estimate] = await Promise.all([
+    fundBasic(pool, code),
+    navSeries(pool, code, 120),
+    latestHoldings(pool, code),
+    estimateSeries(pool, code)
+  ])
   if (!basic) {
     console.warn(`[analyze] ${code} 跳过：fund_basic 无此基金，先 --fund ${code}`)
     return null
   }
-  const nav = await navSeries(pool, code, 120)
   if (nav.length < 5) {
     console.warn(`[analyze] ${code} 跳过：净值数据不足（${nav.length} 条）`)
     return null
   }
-  const holdings = await latestHoldings(pool, code)
-  // 盘中估值：最近 24h 采样（盘前/非交易日通常为空，buildUserPrompt 内自动省略该块）
-  const estimate = await estimateSeries(pool, code)
 
   // 用户持仓：显式 cost 参数优先；否则从该用户 fund_trade 移动加权计算（M7/M9）
   let position: PositionSummary | null = null
@@ -554,15 +650,11 @@ export async function analyzeFund(
   }
 
   // 组合上下文：单基金判断看不到"和已有基金是不是同一批股票"，这里补上
-  const portfolioBlock = await loadPortfolioContext(pool, userId, code)
+  const portfolioBlock = await loadPortfolioContext(pool, userId, code, ctx.portfolioCache)
 
-  const strategy: StrategyId = ctx.strategy ?? 'rule'
-  const strategyDef = getStrategy(strategy)
-  const meta = strategyDef.meta
-
-  // 规则引擎参考分：是否注入由策略自身声明（自主类策略不喂规则分，避免锚定）
+  // 规则引擎参考分：只在有策略需要时计算一次（自主策略不注入规则分，避免锚定）
   let ruleBlock: string | null = null
-  if (strategyDef.includeRuleBlock && ctx.rulesInLLM !== false) {
+  if (needRuleBlock && ctx.rulesInLLM !== false) {
     try {
       const { computeRuleScore, formatRuleBlock } = await import('../scorer/ruleScore')
       const rs = await computeRuleScore(pool, aiFundPool, code)
@@ -581,6 +673,11 @@ export async function analyzeFund(
     console.warn(`[analyze] ${code} 板块估值分位计算失败（忽略继续）: ${(e as Error).message}`)
   }
 
+  // 池内趋势排名：单基金分析也看到跨基金相对强弱（多策略批量共享同一份）
+  const poolRankingBlock = needPoolRanking
+    ? await loadPoolRanking(pool, userId, ctx.poolRankingCache)
+    : null
+
   const policy = {
     takeProfitPct:
       ctx.takeProfitPct && ctx.takeProfitPct > 0 ? ctx.takeProfitPct : DEFAULT_POLICY.takeProfitPct,
@@ -588,28 +685,59 @@ export async function analyzeFund(
       ctx.stopLossPct && ctx.stopLossPct > 0 ? ctx.stopLossPct : DEFAULT_POLICY.stopLossPct
   }
 
-  const userPrompt = buildUserPrompt({
-    fundName: basic.name,
+  return {
     code,
+    basic,
     nav,
     holdings,
-    news,
+    estimate,
     position,
     capital,
     fundTarget,
     holdingPath,
-    // 是否展示规则止盈/止损阈值由策略声明：自主类策略不展示，避免被规则锚定
-    policy: strategyDef.includePolicyThresholds ? policy : null,
+    news,
     timeCtx,
-    estimate,
     metricsBlock,
     portfolioBlock,
     ruleBlock,
-    valuationBlock
+    valuationBlock,
+    poolRankingBlock,
+    policy
+  }
+}
+
+/** 用已准备好的数据按单个策略调用 LLM 并解析 */
+async function runStrategyOnPrepared(
+  prepared: PreparedFundData,
+  strategy: StrategyId
+): Promise<AnalyzeResult | null> {
+  const { code, basic } = prepared
+  const strategyDef = getStrategy(strategy)
+  const meta = strategyDef.meta
+
+  const userPrompt = buildUserPrompt({
+    fundName: basic.name,
+    code,
+    nav: prepared.nav,
+    holdings: prepared.holdings,
+    news: prepared.news,
+    position: prepared.position,
+    capital: prepared.capital,
+    fundTarget: prepared.fundTarget,
+    holdingPath: prepared.holdingPath,
+    // 是否展示规则止盈/止损阈值由策略声明：自主类策略不展示，避免被规则锚定
+    policy: strategyDef.includePolicyThresholds ? prepared.policy : null,
+    timeCtx: prepared.timeCtx,
+    estimate: prepared.estimate,
+    metricsBlock: prepared.metricsBlock,
+    portfolioBlock: prepared.portfolioBlock,
+    ruleBlock: strategyDef.includeRuleBlock ? prepared.ruleBlock : null,
+    valuationBlock: prepared.valuationBlock,
+    poolRankingBlock: strategyDef.includePoolRanking ? prepared.poolRankingBlock : null
   })
   const raw = await chatComplete(
     [
-      { role: 'system', content: strategyDef.systemPrompt(policy) },
+      { role: 'system', content: strategyDef.systemPrompt(prepared.policy) },
       { role: 'user', content: userPrompt }
     ],
     // 规则策略 temperature=0：实测同一份数据、同一个 prompt 重复 3 次，0.3 会出现 hold/add/hold 混合（采样噪声），
@@ -630,8 +758,30 @@ export async function analyzeFund(
   return { ...parsed, strategy }
 }
 
+/** 单基金 AI 分析主流程；返回 null 表示跳过（未配置 Key / 数据不足 / 解析失败）。
+ *  userId：持仓成本按该用户计算（多用户 M9，建议基于各自持仓）；默认 1=guanxin */
+export async function analyzeFund(
+  ctx: AnalyzeContext,
+  code: string,
+  cost: number | null = null,
+  userId = 1
+): Promise<AnalyzeResult | null> {
+  const strategy: StrategyId = ctx.strategy ?? 'rule'
+  const strategyDef = getStrategy(strategy)
+  const prepared = await prepareFundData(
+    ctx,
+    code,
+    cost,
+    userId,
+    strategyDef.includeRuleBlock && ctx.rulesInLLM !== false,
+    Boolean(strategyDef.includePoolRanking)
+  )
+  if (!prepared) return null
+  return runStrategyOnPrepared(prepared, strategy)
+}
+
 /**
- * 多策略分析：按所选策略依次跑同一只基金（每个策略一次独立 LLM 调用）。
+ * 多策略分析：同一只基金的数据只取一次，再按所选策略各自调用 LLM（策略间互不影响）。
  * 任一策略失败不影响其他策略；全部失败返回空 advices 与 errors。
  */
 export async function analyzeFundWithStrategies(
@@ -643,11 +793,28 @@ export async function analyzeFundWithStrategies(
 ): Promise<MultiAnalyzeResult> {
   const list = normalizeStrategies(strategies)
   const out: MultiAnalyzeResult = { advices: [], errors: [] }
+  const needRuleBlock =
+    ctx.rulesInLLM !== false && list.some((s) => getStrategy(s).includeRuleBlock)
+  const needPoolRanking = list.some((s) => Boolean(getStrategy(s).includePoolRanking))
+  let prepared: PreparedFundData | null = null
+  try {
+    prepared = await prepareFundData(ctx, code, cost, userId, needRuleBlock, needPoolRanking)
+  } catch (e) {
+    const msg = (e as Error).message
+    console.error(`[analyze] ${code} 取数/组装异常: ${msg}`)
+    for (const s of list) out.errors.push({ strategy: s, error: msg })
+    return out
+  }
+  if (!prepared) {
+    for (const s of list)
+      out.errors.push({ strategy: s, error: '未产出建议（未配置 Key / 数据不足）' })
+    return out
+  }
   for (const s of list) {
     try {
-      const r = await analyzeFund({ ...ctx, strategy: s }, code, cost, userId)
+      const r = await runStrategyOnPrepared(prepared, s)
       if (r) out.advices.push(r)
-      else out.errors.push({ strategy: s, error: '未产出建议（未配置 Key / 数据不足 / 解析失败）' })
+      else out.errors.push({ strategy: s, error: '未产出建议（解析失败）' })
     } catch (e) {
       const msg = (e as Error).message
       console.error(`[analyze] ${code} [${strategyMeta(s).name}] 异常: ${msg}`)

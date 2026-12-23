@@ -5,7 +5,7 @@
 //   3) 在 strategies/index.ts 的 REGISTRY 注册
 // analyze.ts 只面向 StrategyRuntime 编程，不包含任何具体策略的分支判断。
 
-export type StrategyId = 'rule' | 'autonomous'
+export type StrategyId = 'rule' | 'autonomous' | 'trend'
 
 export interface StrategyMeta {
   id: StrategyId
@@ -46,6 +46,8 @@ export interface StrategyRuntime {
   includeRuleBlock: boolean
   /** 是否在「资金与仓位」块展示规则止盈/止损阈值（自主类策略应关闭，避免被规则锚定） */
   includePolicyThresholds: boolean
+  /** 是否注入「池内趋势排名」块（跨基金动量/均线相对强弱；趋势类策略需要） */
+  includePoolRanking?: boolean
 }
 
 export function pctNum(v: number): string {

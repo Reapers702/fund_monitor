@@ -26,7 +26,14 @@ export async function upsertFundBasic(pool: Pool, fund: FundBasicInput): Promise
        keeper = COALESCE(EXCLUDED.keeper, fund_basic.keeper),
        found_date = COALESCE(EXCLUDED.found_date, fund_basic.found_date),
        updated_at = now()`,
-    [fund.code, fund.name, fund.fullName ?? null, fund.manager ?? null, fund.keeper ?? null, fund.foundDate ?? null]
+    [
+      fund.code,
+      fund.name,
+      fund.fullName ?? null,
+      fund.manager ?? null,
+      fund.keeper ?? null,
+      fund.foundDate ?? null
+    ]
   )
 }
 
@@ -74,43 +81,34 @@ export async function saveNavRows(
   rows: NavRow[],
   mode: 'seed' | 'daily'
 ): Promise<number> {
-  if (rows.length === 0) return 0
-  const sql =
+  const valid = rows.filter((r) => r.fsrq)
+  if (valid.length === 0) return 0
+  // 整批 unnest upsert：首次补种一只老基金可能上千条净值，逐行 INSERT 要走上千次往返。
+  // 语义与逐行一致：seed 用 DO NOTHING 可重跑；daily 用 DO UPDATE 滚动当日修正。
+  const conflict =
     mode === 'seed'
-      ? `INSERT INTO fund_nav_daily (fund_code, trade_date, dwjz, ljjz, jzzzl, sgzt, shzt)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
-         ON CONFLICT (fund_code, trade_date) DO NOTHING`
-      : `INSERT INTO fund_nav_daily (fund_code, trade_date, dwjz, ljjz, jzzzl, sgzt, shzt)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
-         ON CONFLICT (fund_code, trade_date) DO UPDATE SET
+      ? 'DO NOTHING'
+      : `DO UPDATE SET
            dwjz = EXCLUDED.dwjz, ljjz = EXCLUDED.ljjz, jzzzl = EXCLUDED.jzzzl,
            sgzt = EXCLUDED.sgzt, shzt = EXCLUDED.shzt`
-
-  const client = await pool.connect()
-  try {
-    await client.query('BEGIN')
-    let inserted = 0
-    for (const r of rows) {
-      if (!r.fsrq) continue
-      const res = await client.query(sql, [
-        code,
-        r.fsrq,
-        r.dwjz,
-        r.ljjz,
-        r.jzzzl,
-        r.sgzt,
-        r.shzt
-      ])
-      inserted += (res.rowCount ?? 0) > 0 ? 1 : 0
-    }
-    await client.query('COMMIT')
-    return inserted
-  } catch (e) {
-    await client.query('ROLLBACK').catch(() => {})
-    throw e
-  } finally {
-    client.release()
-  }
+  const res = await pool.query(
+    `INSERT INTO fund_nav_daily (fund_code, trade_date, dwjz, ljjz, jzzzl, sgzt, shzt)
+     SELECT $1, t.d, t.dwjz, t.ljjz, t.jzzzl, t.sgzt, t.shzt
+     FROM unnest($2::date[], $3::numeric[], $4::numeric[], $5::numeric[], $6::text[], $7::text[])
+          AS t(d, dwjz, ljjz, jzzzl, sgzt, shzt)
+     ON CONFLICT (fund_code, trade_date) ${conflict}
+     RETURNING 1`,
+    [
+      code,
+      valid.map((r) => r.fsrq),
+      valid.map((r) => r.dwjz),
+      valid.map((r) => r.ljjz),
+      valid.map((r) => r.jzzzl),
+      valid.map((r) => r.sgzt),
+      valid.map((r) => r.shzt)
+    ]
+  )
+  return res.rowCount ?? 0
 }
 
 // ---------- fund_holdings ----------
@@ -128,28 +126,29 @@ export async function saveHoldings(
   pool: Pool,
   code: string,
   reportDate: string,
-  rows: { rank: number; stockCode: string | null; stockName: string | null; weight: number | null }[]
+  rows: {
+    rank: number
+    stockCode: string | null
+    stockName: string | null
+    weight: number | null
+  }[]
 ): Promise<number> {
   if (rows.length === 0) return 0
-  const client = await pool.connect()
-  try {
-    await client.query('BEGIN')
-    let inserted = 0
-    for (const r of rows) {
-      const res = await client.query(
-        `INSERT INTO fund_holdings (fund_code, report_date, rank, stock_code, stock_name, weight)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (fund_code, report_date, rank) DO NOTHING`,
-        [code, reportDate, r.rank, r.stockCode, r.stockName, r.weight]
-      )
-      inserted += (res.rowCount ?? 0) > 0 ? 1 : 0
-    }
-    await client.query('COMMIT')
-    return inserted
-  } catch (e) {
-    await client.query('ROLLBACK').catch(() => {})
-    throw e
-  } finally {
-    client.release()
-  }
+  const res = await pool.query(
+    `INSERT INTO fund_holdings (fund_code, report_date, rank, stock_code, stock_name, weight)
+     SELECT $1, $2::date, t.r, t.c, t.n, t.w
+     FROM unnest($3::int[], $4::text[], $5::text[], $6::numeric[])
+          AS t(r, c, n, w)
+     ON CONFLICT (fund_code, report_date, rank) DO NOTHING
+     RETURNING 1`,
+    [
+      code,
+      reportDate,
+      rows.map((r) => r.rank),
+      rows.map((r) => r.stockCode),
+      rows.map((r) => r.stockName),
+      rows.map((r) => r.weight)
+    ]
+  )
+  return res.rowCount ?? 0
 }

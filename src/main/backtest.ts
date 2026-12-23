@@ -269,7 +269,7 @@ async function decide(
     }
     const rs = bench ? computeRelativeStrength(nav, bench, [20, 60], BENCHMARK_NAME) : null
     metricsBlock = formatMetricsBlock(fundMetrics, rs)
-  } catch (e) {
+  } catch {
     metricsBlock = null
   }
 

@@ -18,14 +18,17 @@
 //      写成"今天"的行就是脏数据（实测：凌晨 1:30 跑的一次同步把 10-09 那根K线写成 10-12 的行）。
 import { configPath, ensureConfigFile } from './config'
 import { createPool, ensureSchema } from './storage/db'
-import { cleanupWeekendStockRows, latestKlineDate, saveStockDaily } from './storage/stockRepo'
+import { cleanupWeekendStockRows, latestKlineDates, saveStockDaily } from './storage/stockRepo'
 import { saveEstimate } from './storage/estimateRepo'
 import { getMarkers, setMarkers } from './storage/crawlMarker'
 import { beginTask, failTask, finishTask, taskPhase, taskStep, taskTick } from './tasks'
 import { prefetchQuotes, secidOf, stockKlines, stockQuote } from './crawler/market'
 import { estimateT1, estimateT3, findTrackingIndex } from './crawler/estimate'
 import { syncFund } from './fund'
-import { isTradingDay as isTradingDayCal, latestClosedTradingDayStr } from './scheduler/tradingCalendar'
+import {
+  isTradingDay as isTradingDayCal,
+  latestClosedTradingDayStr
+} from './scheduler/tradingCalendar'
 import { nowMinutes } from './scheduler/time'
 import { decideKlineNeed, filterFinalKlines } from './klinePlan'
 import { logInfo } from './logger'
@@ -86,17 +89,6 @@ async function activeFunds(pool: Pool): Promise<ActiveFund[]> {
   return r.rows
 }
 
-/** 某基金最新报告期的持仓股代码（去重） */
-async function latestHoldingCodes(pool: Pool, code: string): Promise<string[]> {
-  const r = await pool.query<{ stock_code: string }>(
-    `SELECT DISTINCT stock_code FROM fund_holdings
-     WHERE fund_code = $1 AND report_date = (SELECT max(report_date) FROM fund_holdings WHERE fund_code = $1)
-     ORDER BY stock_code`,
-    [code]
-  )
-  return r.rows.map((x) => x.stock_code).filter((c): c is string => Boolean(c))
-}
-
 /** 核心采集逻辑：返回结构化结果，不负责连接池生命周期 */
 export async function runQuotesCore(pool: Pool): Promise<QuotesResult> {
   const result: QuotesResult = {
@@ -125,18 +117,29 @@ export async function runQuotesCore(pool: Pool): Promise<QuotesResult> {
   }
 }
 
-/** 活跃基金的全部重仓股（去重）。runQuotesCore 与收盘后日K校正共用 */
+/** 活跃基金的全部重仓股（去重，一次查询）。runQuotesCore 与收盘后日K校正共用 */
 async function activeHoldingCodes(pool: Pool, funds: ActiveFund[]): Promise<string[]> {
-  const all = new Set<string>()
-  for (const f of funds) {
-    const codes = await latestHoldingCodes(pool, f.fund_code)
-    codes.forEach((c) => all.add(c))
-  }
-  return [...all]
+  if (funds.length === 0) return []
+  const r = await pool.query<{ stock_code: string }>(
+    `SELECT DISTINCT h.stock_code
+     FROM fund_holdings h
+     JOIN (
+       SELECT fund_code, max(report_date) AS report_date
+       FROM fund_holdings WHERE fund_code = ANY($1) GROUP BY fund_code
+     ) m ON m.fund_code = h.fund_code AND m.report_date = h.report_date
+     WHERE h.stock_code IS NOT NULL AND h.stock_code <> ''
+     ORDER BY h.stock_code`,
+    [funds.map((f) => f.fund_code)]
+  )
+  return r.rows.map((x) => x.stock_code)
 }
 
 /** runQuotesCore 主体（进度埋点已铺开，故单独拆一层，让异常统一落 failTask） */
-async function runQuotesBody(pool: Pool, funds: ActiveFund[], result: QuotesResult): Promise<QuotesResult> {
+async function runQuotesBody(
+  pool: Pool,
+  funds: ActiveFund[],
+  result: QuotesResult
+): Promise<QuotesResult> {
   const today = todayStr()
   // 注意：这里刻意不再 clearQuoteCache()。批量预热用 force=true 覆盖所需标的，
   // 而清空整个缓存会顺带干掉"另一个正在跑的任务"刚预热好的数据（调度器估值采样与本流程可能重叠），
@@ -209,7 +212,10 @@ async function runQuotesBody(pool: Pool, funds: ActiveFund[], result: QuotesResu
       }
     })
   } else {
-    taskStep('quotes', '非交易时段：跳过当日实时价入库（沿用官方日K，避免把上一交易日行情当成今天）')
+    taskStep(
+      'quotes',
+      '非交易时段：跳过当日实时价入库（沿用官方日K，避免把上一交易日行情当成今天）'
+    )
   }
 
   // 5. 盘中估值（T1 跟踪指数 / T2 主题 ETF / T3 重仓股加权）：读第 3 步同一份缓存，只补尚未取到的
@@ -271,10 +277,13 @@ async function syncStocksKlines(
   if (stockList.length === 0) return summary
 
   const klineTarget = latestClosedTradingDayStr()
-  const markerMap = await getMarkers(pool, stockList.map(klineMarker))
+  const [markerMap, latestMap] = await Promise.all([
+    getMarkers(pool, stockList.map(klineMarker)),
+    latestKlineDates(pool, stockList)
+  ])
   const need: string[] = []
   for (const code of stockList) {
-    const latest = await latestKlineDate(pool, code)
+    const latest = latestMap.get(code) ?? null
     const decision = decideKlineNeed({
       latestKlineDate: latest,
       latestClosed: klineTarget,
@@ -319,7 +328,9 @@ async function syncStocksKlines(
   if (klineFetched.length > 0) await setMarkers(pool, klineFetched)
 
   if (summary.fixed > 0)
-    logInfo(`[quotes] 日K 校正 ${summary.fixed} 行（用数据源官方日K 覆盖非官方行，如实时价快照/历史脏行）`)
+    logInfo(
+      `[quotes] 日K 校正 ${summary.fixed} 行（用数据源官方日K 覆盖非官方行，如实时价快照/历史脏行）`
+    )
   return summary
 }
 
@@ -457,9 +468,18 @@ async function estimateFunds(
         estPct: est.estPct,
         source: est.source
       })
-      if (saved) estimates.push({ code: f.fund_code, name: est.indexName ?? '', source: est.source, pct: est.estPct })
+      if (saved)
+        estimates.push({
+          code: f.fund_code,
+          name: est.indexName ?? '',
+          source: est.source,
+          pct: est.estPct
+        })
       // 逐基金进度（"哪个估值完了"）：仅在 runQuotesCore 开启的任务里登记，调度器采样时无任务是空操作
-      taskStep('quotes', `${f.fund_code} ${f.fund_name} ${estSourceText(est.source)} ${fmtPctText(est.estPct)}`)
+      taskStep(
+        'quotes',
+        `${f.fund_code} ${f.fund_name} ${estSourceText(est.source)} ${fmtPctText(est.estPct)}`
+      )
     } catch (e) {
       const msg = (e as Error).message
       errors.push({ code: f.fund_code, message: `估值: ${msg}` })
@@ -497,7 +517,11 @@ async function estimateOneFund(
 
   // T3：主动型——最近季报重仓股按权重加权
   try {
-    const holdings = await pool.query<{ stock_code: string | null; stock_name: string | null; weight: string | null }>(
+    const holdings = await pool.query<{
+      stock_code: string | null
+      stock_name: string | null
+      weight: string | null
+    }>(
       `SELECT stock_code, stock_name, weight FROM fund_holdings
        WHERE fund_code = $1 AND report_date = (SELECT max(report_date) FROM fund_holdings WHERE fund_code = $1)
        ORDER BY rank`,
@@ -525,7 +549,9 @@ async function estimateOneFund(
 }
 
 /** 盘中高频估值采样：对全局活跃基金（所有用户自选并集，去重）做 T1/T2/T3 估值入库 */
-export async function sampleEstimatesCore(pool: Pool): Promise<{ sampled: number; errors: number }> {
+export async function sampleEstimatesCore(
+  pool: Pool
+): Promise<{ sampled: number; errors: number }> {
   const funds = await activeFunds(pool)
   if (funds.length === 0) return { sampled: 0, errors: 0 }
   const r = await estimateFunds(pool, funds)
@@ -568,7 +594,9 @@ export async function runQuotes(): Promise<number> {
   )
   for (const e of r.estimates) {
     const tag = e.source === 'tracking_index' ? 'T1' : e.source === 'theme_etf' ? 'T2' : 'T3'
-    console.log(`[quotes] ${e.code} ${tag} ${e.name} 实时 ${e.pct !== null ? e.pct + '%' : 'N/A'}（新采样）`)
+    console.log(
+      `[quotes] ${e.code} ${tag} ${e.name} 实时 ${e.pct !== null ? e.pct + '%' : 'N/A'}（新采样）`
+    )
   }
   for (const er of r.errors) {
     console.warn(`[quotes] ${er.code} 行情失败: ${er.message}`)

@@ -1,7 +1,6 @@
 import { ipcMain, app, shell } from 'electron'
-import type { BrowserWindow } from 'electron'
 import { loadConfig, saveConfig } from './config'
-import { createPool, createAiFundPool, ensureSchema } from './storage/db'
+import { getSharedPool, getSharedAiFundPool, ensureSchemaOnce } from './storage/db'
 import { recentNews } from './news/reader'
 import { recentLogs, getLogDir, getLogFilePath } from './logger'
 import { requestStats } from './crawler/requestLog'
@@ -35,6 +34,8 @@ import { computeRuleScore } from './scorer/ruleScore'
 import { notifyAdviceBatch } from './notifier'
 import { runQuotesCore } from './quotes'
 import { runAnalyzeAllCore } from './analyze'
+import { generatePortfolioPlan, getLatestPortfolioPlan } from './portfolioPlan'
+import type { PortfolioPlan } from './portfolioPlan'
 import { getSchedulerState } from './scheduler'
 import { taskProgressList, isTaskBusy } from './tasks'
 import type { TaskProgress } from './tasks'
@@ -64,7 +65,7 @@ import {
  * 注册主进程 IPC 处理器（渲染进程经 preload 的 window.api 调用）。
  * 业务模块：funds / nav / estimate / holdings / advice / news / config。
  */
-export function registerIpcHandlers(_win: BrowserWindow): void {
+export function registerIpcHandlers(): void {
   // 最小链路测试：app:ping -> pong（渲染进程挂载时调用一次，日志用于验证 IPC 通断）
   ipcMain.handle('app:ping', () => {
     console.log('[ipc] app:ping -> pong')
@@ -74,7 +75,7 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
   // 应用环境信息（渲染进程"设置/关于"展示用）
   ipcMain.handle('app:getAppInfo', (): AppInfo => ({
     name: 'fund_monitor',
-    version: '0.1.0',
+    version: app.getVersion(),
     electron: process.versions.electron ?? '',
     node: process.versions.node ?? '',
     chrome: process.versions.chrome ?? '',
@@ -105,7 +106,7 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
   // 当前用户
   ipcMain.handle('user:getCurrent', async (): Promise<{ id: number; name: string }> => {
     const cfg = loadConfig()
-    const pool = createPool(cfg)
+    const pool = getSharedPool(cfg)
     try {
       const r = await pool.query<{ id: number; name: string }>(
         'SELECT id, name FROM app_user WHERE id = $1',
@@ -114,32 +115,32 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
       if (r.rows.length === 0) return { id: 1, name: 'guanxin' }
       return r.rows[0]
     } finally {
-      await pool.end().catch(() => {})
+      // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
     }
   })
 
   // 用户列表
   ipcMain.handle('user:list', async (): Promise<AppUserRow[]> => {
     const cfg = loadConfig()
-    const pool = createPool(cfg)
+    const pool = getSharedPool(cfg)
     try {
       await ensureDefaultUser(pool)
       return await listUsers(pool)
     } finally {
-      await pool.end().catch(() => {})
+      // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
     }
   })
 
   // 新建用户并切换为当前用户
   ipcMain.handle('user:create', async (_e, name: string): Promise<{ id: number; name: string }> => {
     const cfg = loadConfig()
-    const pool = createPool(cfg)
+    const pool = getSharedPool(cfg)
     try {
       const id = await createUser(pool, name)
       setCurrentUserId(id)
       return { id, name: name.trim() }
     } finally {
-      await pool.end().catch(() => {})
+      // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
     }
   })
 
@@ -152,23 +153,23 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
 
   ipcMain.handle('funds:list', async (): Promise<FundCard[]> => {
     const cfg = loadConfig()
-    const pool = createPool(cfg)
+    const pool = getSharedPool(cfg)
     try {
       return await listFunds(pool, getCurrentUserId())
     } catch (e) {
       console.error('[ipc] funds:list 失败:', (e as Error).message)
       throw e
     } finally {
-      await pool.end().catch(() => {})
+      // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
     }
   })
 
   // 添加/同步基金（详情 + 净值增量/补种 + 持仓）+ 加入当前用户自选；基金数据全局共享不重复抓取
   ipcMain.handle('funds:add', async (_e, code: string): Promise<FundSyncResult> => {
     const cfg = loadConfig()
-    const pool = createPool(cfg)
+    const pool = getSharedPool(cfg)
     try {
-      await ensureSchema(pool)
+      await ensureSchemaOnce(pool)
       const r = await syncFund(pool, code, (s) => console.log(`[ipc funds:add] ${s}`))
       await pool.query(
         `INSERT INTO user_fund (user_id, fund_code, is_active) VALUES ($1, $2, 1)
@@ -180,21 +181,21 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
       console.error(`[ipc] funds:add ${code} 失败:`, (e as Error).message)
       throw e
     } finally {
-      await pool.end().catch(() => {})
+      // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
     }
   })
 
   // 停用/启用（当前用户自选）
   ipcMain.handle('funds:toggle', async (_e, code: string, active: boolean): Promise<void> => {
     const cfg = loadConfig()
-    const pool = createPool(cfg)
+    const pool = getSharedPool(cfg)
     try {
       await pool.query(
         'UPDATE user_fund SET is_active = $3, updated_at = now() WHERE user_id = $1 AND fund_code = $2',
         [getCurrentUserId(), code, active ? 1 : 0]
       )
     } finally {
-      await pool.end().catch(() => {})
+      // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
     }
   })
 
@@ -202,8 +203,8 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
 
   ipcMain.handle('fund:detail', async (_e, code: string, days = 120): Promise<FundDetail> => {
     const cfg = loadConfig()
-    const pool = createPool(cfg)
-    const aiFundPool = createAiFundPool(cfg)
+    const pool = getSharedPool(cfg)
+    const aiFundPool = getSharedAiFundPool(cfg)
     try {
       const uid = getCurrentUserId()
       // 净值/建议一次取足（净值 400 日覆盖 1 年+复盘、建议 200 条）：展示用切片，复盘用全量，避免重复查库
@@ -242,18 +243,17 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
         ruleScore: await computeRuleScore(pool, aiFundPool, code)
       }
     } finally {
-      await pool.end().catch(() => {})
-      await aiFundPool.end().catch(() => {})
+      // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
     }
   })
 
   // 手动触发单基金 AI 分析（详情页"立即分析"按钮；按当前用户持仓计算建议，写 ds_advice + 非 hold 桌面通知）
   ipcMain.handle('advice:analyze', async (_e, code: string): Promise<AdviceRunResult> => {
     const cfg = loadConfig()
-    const pool = createPool(cfg)
-    const aiFundPool = createAiFundPool(cfg)
+    const pool = getSharedPool(cfg)
+    const aiFundPool = getSharedAiFundPool(cfg)
     try {
-      await ensureSchema(pool)
+      await ensureSchemaOnce(pool)
       const uid = getCurrentUserId()
       const { advices, errors } = await analyzeFundWithStrategies(
         {
@@ -319,17 +319,16 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
       console.error(`[ipc] advice:analyze ${code} 失败:`, (e as Error).message)
       return { ok: false, skipped: false, reason: (e as Error).message, advices: [], errors: [] }
     } finally {
-      await pool.end().catch(() => {})
-      await aiFundPool.end().catch(() => {})
+      // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
     }
   })
 
   // 手动触发行情+估值采集（"我的基金"页"刷新行情/估值"按钮）
   ipcMain.handle('quotes:run', async (): Promise<QuotesRunResult> => {
     const cfg = loadConfig()
-    const pool = createPool(cfg)
+    const pool = getSharedPool(cfg)
     try {
-      await ensureSchema(pool)
+      await ensureSchemaOnce(pool)
       clearBenchmarkCache() // 手动刷新后基准也用最新的，避免超额收益停留在 30 分钟前的缓存
       const r = await runQuotesCore(pool)
       return { ok: true, error: null, result: r }
@@ -339,17 +338,17 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
       else console.error('[ipc] quotes:run 失败:', (e as Error).message)
       return { ok: false, error: (e as Error).message, result: null }
     } finally {
-      await pool.end().catch(() => {})
+      // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
     }
   })
 
   // 手动触发全部基金 AI 分析（"我的基金"页"全部AI分析"按钮）
   ipcMain.handle('advice:analyzeAll', async (): Promise<AnalyzeAllRunResult> => {
     const cfg = loadConfig()
-    const pool = createPool(cfg)
-    const aiFundPool = createAiFundPool(cfg)
+    const pool = getSharedPool(cfg)
+    const aiFundPool = getSharedAiFundPool(cfg)
     try {
-      await ensureSchema(pool)
+      await ensureSchemaOnce(pool)
       const r = await runAnalyzeAllCore(pool, aiFundPool)
       return { ok: true, error: null, result: r }
     } catch (e) {
@@ -358,15 +357,14 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
       else console.error('[ipc] advice:analyzeAll 失败:', (e as Error).message)
       return { ok: false, error: (e as Error).message, result: null }
     } finally {
-      await pool.end().catch(() => {})
-      await aiFundPool.end().catch(() => {})
+      // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
     }
   })
 
   // 估值说明页：当前用户自选基金的最新估值来源 + 名称规则匹配结果（不拉实时行情）
   ipcMain.handle('estimate:guide', async (): Promise<EstimateGuideFund[]> => {
     const cfg = loadConfig()
-    const pool = createPool(cfg)
+    const pool = getSharedPool(cfg)
     try {
       const rows = await estimateGuide(pool, getCurrentUserId())
       return rows.map((r) => {
@@ -386,28 +384,28 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
       console.error('[ipc] estimate:guide 失败:', (e as Error).message)
       throw e
     } finally {
-      await pool.end().catch(() => {})
+      // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
     }
   })
 
   // 估值误差统计（估值说明页：当前用户自选基金各估值方式最近 N 日误差）
   ipcMain.handle('estimate:diff', async (_e, days = 20): Promise<EstimateDiffStat[]> => {
     const cfg = loadConfig()
-    const pool = createPool(cfg)
+    const pool = getSharedPool(cfg)
     try {
       return await estimateDiffStats(pool, getCurrentUserId(), days)
     } catch (e) {
       console.error('[ipc] estimate:diff 失败:', (e as Error).message)
       throw e
     } finally {
-      await pool.end().catch(() => {})
+      // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
     }
   })
 
   // 组合视角（持仓页）：跨基金重仓股重叠/隐性集中度 + 基金相关性（纯函数在 portfolio/portfolio 计算）
   ipcMain.handle('portfolio:analysis', async (): Promise<PortfolioAnalysis> => {
     const cfg = loadConfig()
-    const pool = createPool(cfg)
+    const pool = getSharedPool(cfg)
     try {
       const uid = getCurrentUserId()
       const [funds, positions] = await Promise.all([listFunds(pool, uid), listPositions(pool, uid)])
@@ -431,7 +429,34 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
       console.error('[ipc] portfolio:analysis 失败:', (e as Error).message)
       throw e
     } finally {
-      await pool.end().catch(() => {})
+      // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
+    }
+  })
+
+  // ---------- AI 组合全局配置建议（所有自选基金一次全局统筹） ----------
+
+  ipcMain.handle('portfolio:getPlan', async (): Promise<PortfolioPlan | null> => {
+    const cfg = loadConfig()
+    const pool = getSharedPool(cfg)
+    try {
+      return await getLatestPortfolioPlan(pool, getCurrentUserId())
+    } catch (e) {
+      // 老库可能还没建 portfolio_plan 表：返回 null，等用户点击生成时 ensureSchemaOnce 后可用
+      console.warn('[ipc] portfolio:getPlan 失败:', (e as Error).message)
+      return null
+    }
+  })
+
+  ipcMain.handle('portfolio:generatePlan', async (): Promise<PortfolioPlan> => {
+    const cfg = loadConfig()
+    const pool = getSharedPool(cfg)
+    const aiFundPool = getSharedAiFundPool(cfg)
+    try {
+      await ensureSchemaOnce(pool)
+      return await generatePortfolioPlan(pool, aiFundPool, getCurrentUserId())
+    } catch (e) {
+      console.error('[ipc] portfolio:generatePlan 失败:', (e as Error).message)
+      throw e
     }
   })
 
@@ -439,14 +464,14 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
 
   ipcMain.handle('news:recent', async (_e, limit?: number): Promise<NewsRow[]> => {
     const cfg = loadConfig()
-    const pool = createAiFundPool(cfg)
+    const pool = getSharedAiFundPool(cfg)
     try {
       return await recentNews(pool, limit ?? 50)
     } catch (e) {
       console.error('[ipc] news:recent 失败:', (e as Error).message)
       throw e
     } finally {
-      await pool.end().catch(() => {})
+      // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
     }
   })
 
@@ -454,11 +479,11 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
 
   ipcMain.handle('position:list', async (): Promise<PositionSummary[]> => {
     const cfg = loadConfig()
-    const pool = createPool(cfg)
+    const pool = getSharedPool(cfg)
     try {
       return await listPositions(pool, getCurrentUserId())
     } finally {
-      await pool.end().catch(() => {})
+      // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
     }
   })
 
@@ -466,7 +491,7 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
     'position:detail',
     async (_e, code: string): Promise<{ summary: PositionSummary; trades: TradeRow[] }> => {
       const cfg = loadConfig()
-      const pool = createPool(cfg)
+      const pool = getSharedPool(cfg)
       try {
         const uid = getCurrentUserId()
         const [summary, trades] = await Promise.all([
@@ -475,7 +500,7 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
         ])
         return { summary, trades }
       } finally {
-        await pool.end().catch(() => {})
+        // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
       }
     }
   )
@@ -484,36 +509,36 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
     'position:addTrade',
     async (_e, t: TradeInput): Promise<{ id: number; summary: PositionSummary }> => {
       const cfg = loadConfig()
-      const pool = createPool(cfg)
+      const pool = getSharedPool(cfg)
       try {
         const uid = getCurrentUserId()
         const id = await addTrade(pool, uid, t)
         const summary = await computePosition(pool, uid, t.fundCode)
         return { id, summary }
       } finally {
-        await pool.end().catch(() => {})
+        // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
       }
     }
   )
 
   ipcMain.handle('position:deleteTrade', async (_e, id: number): Promise<boolean> => {
     const cfg = loadConfig()
-    const pool = createPool(cfg)
+    const pool = getSharedPool(cfg)
     try {
       return await deleteTrade(pool, getCurrentUserId(), id)
     } finally {
-      await pool.end().catch(() => {})
+      // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
     }
   })
 
   // 资金全景：计划投入 / 已投入本金 / 当前市值 / 剩余闲钱 / 各基金占比（持仓页顶部「资金概览」用）
   ipcMain.handle('position:capital', async (): Promise<CapitalSummary> => {
     const cfg = loadConfig()
-    const pool = createPool(cfg)
+    const pool = getSharedPool(cfg)
     try {
       return await computeCapitalSummary(pool, getCurrentUserId())
     } finally {
-      await pool.end().catch(() => {})
+      // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
     }
   })
 
@@ -522,11 +547,11 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
     'position:targets',
     async (): Promise<{ budget: number; targets: FundTarget[] }> => {
       const cfg = loadConfig()
-      const pool = createPool(cfg)
+      const pool = getSharedPool(cfg)
       try {
         return await listFundTargets(pool, getCurrentUserId())
       } finally {
-        await pool.end().catch(() => {})
+        // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
       }
     }
   )
@@ -536,11 +561,11 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
     'position:setTarget',
     async (_e, code: string, targetPct: number | null): Promise<boolean> => {
       const cfg = loadConfig()
-      const pool = createPool(cfg)
+      const pool = getSharedPool(cfg)
       try {
         return await setFundTarget(pool, getCurrentUserId(), code, targetPct)
       } finally {
-        await pool.end().catch(() => {})
+        // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
       }
     }
   )
@@ -552,7 +577,7 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
       patch?: { buyFeePct?: number; sellFeePct?: number; marketBudget?: number }
     ): Promise<FundProfile> => {
       const cfg = loadConfig()
-      const pool = createPool(cfg)
+      const pool = getSharedPool(cfg)
       try {
         const uid = getCurrentUserId()
         if (patch) {
@@ -567,7 +592,7 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
         }
         return await getProfile(pool, uid)
       } finally {
-        await pool.end().catch(() => {})
+        // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
       }
     }
   )
@@ -576,10 +601,10 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
   // 与 CLI --alerts 一致；同一天同类已推过的不重复推（alert_log 去重）
   ipcMain.handle('alerts:run', async (): Promise<AlertRunResult> => {
     const cfg = loadConfig()
-    const pool = createPool(cfg)
-    const aiFundPool = createAiFundPool(cfg)
+    const pool = getSharedPool(cfg)
+    const aiFundPool = getSharedAiFundPool(cfg)
     try {
-      await ensureSchema(pool)
+      await ensureSchemaOnce(pool)
       const merged: AlertRunResult = { evaluated: 0, triggered: 0, notified: 0, items: [] }
       for (const scope of ['intraday', 'close'] as const) {
         const r = await runAlertCheck(pool, aiFundPool, cfg, scope)
@@ -593,8 +618,7 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
       console.error('[ipc] alerts:run 失败:', (e as Error).message)
       throw e
     } finally {
-      await pool.end().catch(() => {})
-      await aiFundPool.end().catch(() => {})
+      // 共享连接池由 storage/db.ts 管理，不随单次 IPC 关闭
     }
   })
 
@@ -652,7 +676,14 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
   })
 
   ipcMain.handle('config:get', (): AppConfig => {
-    return loadConfig()
+    const cfg = loadConfig()
+    // 数据库密码不下发渲染进程（UI 只读 host/port/db/user）；避免 DevTools/页面脚本拿到明文凭据
+    const mask = (pw: string): string => (pw ? '••••••' : '')
+    return {
+      ...cfg,
+      pg: { ...cfg.pg, password: mask(cfg.pg.password) },
+      aiFund: { ...cfg.aiFund, password: mask(cfg.aiFund.password) }
+    }
   })
 
   // 策略元数据（供设置页动态渲染策略多选、页面按注册表显示策略名称，新增策略无需改 UI）
@@ -672,6 +703,11 @@ export function registerIpcHandlers(_win: BrowserWindow): void {
     // 策略列表至少保留一个合法策略（防渲染进程传空数组/非法值）
     cfg.analyzer.strategies = normalizeStrategies(cfg.analyzer.strategies)
     saveConfig(cfg)
-    return cfg
+    const mask = (pw: string): string => (pw ? '••••••' : '')
+    return {
+      ...cfg,
+      pg: { ...cfg.pg, password: mask(cfg.pg.password) },
+      aiFund: { ...cfg.aiFund, password: mask(cfg.aiFund.password) }
+    }
   })
 }

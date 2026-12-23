@@ -29,6 +29,25 @@ export async function latestKlineDate(pool: Pool, code: string): Promise<string 
   return r.rows[0]?.d ?? null
 }
 
+/** 批量取多只股票的最新官方日K日期（一次查询替代逐只 N+1） */
+export async function latestKlineDates(
+  pool: Pool,
+  codes: string[]
+): Promise<Map<string, string | null>> {
+  const out = new Map<string, string | null>()
+  if (codes.length === 0) return out
+  const r = await pool.query<{ stock_code: string; d: string | null }>(
+    `SELECT stock_code, to_char(max(trade_date), 'YYYY-MM-DD') AS d
+     FROM stock_daily
+     WHERE stock_code = ANY($1) AND source = 'kline'
+     GROUP BY stock_code`,
+    [codes]
+  )
+  for (const row of r.rows) out.set(row.stock_code, row.d)
+  for (const code of codes) if (!out.has(code)) out.set(code, null)
+  return out
+}
+
 /** 幂等入库日线：
  *  - source='kline'（官方日K）：覆盖非 kline 的既有行（校正脏数据），
  *    但不重复改写已有的官方行（避免同一根K线反复写、也避免被延迟返回的旧值回退）。
@@ -79,6 +98,8 @@ export async function saveStockDaily(
  *  官方日K 永远不会有周六/周日：出现只可能是"非交易时段把上一交易日行情当成今天写入"的脏数据
  *  （且永远不会被官方日K 覆盖，会污染相关性/回测）。只按星期判断，不依赖节假日表，绝不误删。 */
 export async function cleanupWeekendStockRows(pool: Pool): Promise<number> {
-  const r = await pool.query(`DELETE FROM stock_daily WHERE EXTRACT(ISODOW FROM trade_date) IN (6, 7)`)
+  const r = await pool.query(
+    `DELETE FROM stock_daily WHERE EXTRACT(ISODOW FROM trade_date) IN (6, 7)`
+  )
   return r.rowCount ?? 0
 }

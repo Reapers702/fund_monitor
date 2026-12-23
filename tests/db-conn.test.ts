@@ -16,7 +16,10 @@ import {
   createPool,
   ensureSchema,
   ensureSchemaOnce,
-  isTransientConnError
+  isTransientConnError,
+  getSharedPool,
+  getSharedAiFundPool,
+  closeSharedPools
 } from '../src/main/storage/db'
 
 const cfg = {
@@ -110,6 +113,29 @@ describe('pg 连接意外中断不再变成未捕获异常', () => {
         Object.assign(new Error('password authentication failed'), { code: '28P01' })
       )
     ).toBe(false)
+  })
+})
+
+describe('共享连接池（IPC / 调度器复用，不再每次调用新建连接池）', () => {
+  it('同一配置复用同一个池；配置变化时换新池；closeSharedPools 可关闭', async () => {
+    const cfgA = { ...cfg, pg: { ...cfg.pg, host: 'shared-a.example' } } as unknown as AppConfig
+    const cfgB = { ...cfg, pg: { ...cfg.pg, host: 'shared-b.example' } } as unknown as AppConfig
+    try {
+      const a1 = getSharedPool(cfgA)
+      const a2 = getSharedPool(cfgA)
+      expect(a1).toBe(a2)
+      const b1 = getSharedPool(cfgB)
+      expect(b1).not.toBe(a1)
+      const n1 = getSharedAiFundPool(cfgA)
+      expect(n1).toBe(getSharedAiFundPool(cfgA))
+      expect(n1).not.toBe(a1)
+    } finally {
+      await closeSharedPools()
+    }
+    // 关闭后重新获取应得到新池（不是已 end 的旧实例）
+    const a3 = getSharedPool(cfgA)
+    expect(a3.listenerCount('error')).toBeGreaterThan(0)
+    await closeSharedPools()
   })
 })
 

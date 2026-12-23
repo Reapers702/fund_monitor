@@ -1,5 +1,5 @@
 import { app } from 'electron'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
 import { setFetchChannel } from './crawler/channel'
 import { normalizeStrategies } from './analyzer/strategies'
@@ -49,7 +49,14 @@ export interface AppConfig {
 }
 
 const DEFAULTS: AppConfig = {
-  pg: { user: '', password: '', host: '127.0.0.1', port: 5432, db: 'fund_monitor', sslmode: 'disable' },
+  pg: {
+    user: '',
+    password: '',
+    host: '127.0.0.1',
+    port: 5432,
+    db: 'fund_monitor',
+    sslmode: 'disable'
+  },
   aiFund: { user: '', password: '', host: '', port: 0, db: 'ai_fund', sslmode: '' },
   deepseek: { apiKey: '', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat' },
   fetcher: {
@@ -94,18 +101,29 @@ function migrateLegacyUserData(): void {
   }
 }
 
+// .env 解析缓存：按 mtime+size 判断是否需要重读（loadConfig 会被高频调用）
+let dotEnvCache: { key: string; data: Record<string, string> } | null = null
+
 /** 项目根 .env（开发回退）：仅在首次生成模板时迁移到 config.json */
 function loadDotEnvOverrides(): Record<string, string> {
   const envFile = join(process.cwd(), '.env')
   if (!existsSync(envFile)) return {}
-  const out: Record<string, string> = {}
-  for (const line of readFileSync(envFile, 'utf8').split(/\r?\n/)) {
-    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/)
-    if (m && !line.trimStart().startsWith('#')) {
-      out[m[1]] = m[2].replace(/^["']|["']$/g, '')
+  try {
+    const st = statSync(envFile)
+    const key = `${envFile}:${st.mtimeMs}:${st.size}`
+    if (dotEnvCache?.key === key) return dotEnvCache.data
+    const out: Record<string, string> = {}
+    for (const line of readFileSync(envFile, 'utf8').split(/\r?\n/)) {
+      const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/)
+      if (m && !line.trimStart().startsWith('#')) {
+        out[m[1]] = m[2].replace(/^["']|["']$/g, '')
+      }
     }
+    dotEnvCache = { key, data: out }
+    return out
+  } catch {
+    return {}
   }
-  return out
 }
 
 interface EnvApplyOptions {
@@ -113,7 +131,11 @@ interface EnvApplyOptions {
   fillOnlyEmpty?: boolean
 }
 
-function applyEnvOverrides(cfg: AppConfig, env: Record<string, string>, opts: EnvApplyOptions = {}): void {
+function applyEnvOverrides(
+  cfg: AppConfig,
+  env: Record<string, string>,
+  opts: EnvApplyOptions = {}
+): void {
   const { fillOnlyEmpty = false } = opts
   const fill = (cur: string | undefined, val: string | undefined): string | undefined => {
     if (!val) return cur
@@ -142,9 +164,12 @@ function applyEnvOverrides(cfg: AppConfig, env: Record<string, string>, opts: En
     }
     if (env.PG_DB) cfg.pg.db = fill(cfg.pg.db, env.PG_DB) ?? cfg.pg.db
   }
-  if (env.DEEPSEEK_API_KEY) cfg.deepseek.apiKey = fill(cfg.deepseek.apiKey, env.DEEPSEEK_API_KEY) ?? cfg.deepseek.apiKey
-  if (env.DEEPSEEK_BASE_URL) cfg.deepseek.baseUrl = fill(cfg.deepseek.baseUrl, env.DEEPSEEK_BASE_URL) ?? cfg.deepseek.baseUrl
-  if (env.DEEPSEEK_MODEL) cfg.deepseek.model = fill(cfg.deepseek.model, env.DEEPSEEK_MODEL) ?? cfg.deepseek.model
+  if (env.DEEPSEEK_API_KEY)
+    cfg.deepseek.apiKey = fill(cfg.deepseek.apiKey, env.DEEPSEEK_API_KEY) ?? cfg.deepseek.apiKey
+  if (env.DEEPSEEK_BASE_URL)
+    cfg.deepseek.baseUrl = fill(cfg.deepseek.baseUrl, env.DEEPSEEK_BASE_URL) ?? cfg.deepseek.baseUrl
+  if (env.DEEPSEEK_MODEL)
+    cfg.deepseek.model = fill(cfg.deepseek.model, env.DEEPSEEK_MODEL) ?? cfg.deepseek.model
 
   // ai_fund 只读库：无独立配置时继承 pg 凭证，仅覆盖 db 名
   const aif = cfg.aiFund
@@ -165,7 +190,8 @@ function applyEnvOverrides(cfg: AppConfig, env: Record<string, string>, opts: En
     }
   } else {
     if (env.AI_FUND_USER) aif.user = fill(aif.user, env.AI_FUND_USER) ?? aif.user
-    if (env.AI_FUND_PASSWORD) aif.password = fill(aif.password, env.AI_FUND_PASSWORD) ?? aif.password
+    if (env.AI_FUND_PASSWORD)
+      aif.password = fill(aif.password, env.AI_FUND_PASSWORD) ?? aif.password
     if (env.AI_FUND_HOST) aif.host = fill(aif.host, env.AI_FUND_HOST) ?? aif.host
     if (env.AI_FUND_PORT) aif.port = fillPort(aif.port, env.AI_FUND_PORT)
     if (env.AI_FUND_DB) aif.db = fill(aif.db, env.AI_FUND_DB) ?? aif.db
@@ -186,7 +212,14 @@ function mergeDefaults(base: AppConfig, raw: Record<string, unknown>): AppConfig
     if (rv === undefined) continue
     const bv = merged[key]
     // 对象型配置节（pg/deepseek/fetcher/analyzer/fetch）逐节合并，其余（funds 等）整体覆盖
-    if (bv && typeof bv === 'object' && !Array.isArray(bv) && typeof rv === 'object' && rv !== null && !Array.isArray(rv)) {
+    if (
+      bv &&
+      typeof bv === 'object' &&
+      !Array.isArray(bv) &&
+      typeof rv === 'object' &&
+      rv !== null &&
+      !Array.isArray(rv)
+    ) {
       merged[key] = { ...(bv as object), ...(rv as object) }
     } else {
       merged[key] = rv
@@ -222,10 +255,30 @@ export function ensureConfigFile(): AppConfig {
   return loadConfig()
 }
 
+// config.json 解析缓存：同一文件 mtime/size 不变就不重复读盘/解析（IPC、调度器、分析每步都会调 loadConfig）。
+// 返回值做一次 structuredClone，调用方（IPC config:save / user.ts setCurrentUserId）可直接修改后 saveConfig。
+let configCache: { path: string; key: string; cfg: AppConfig } | null = null
+
 export function loadConfig(): AppConfig {
   migrateLegacyUserData()
   const path = configPath()
   try {
+    const st = statSync(path)
+    const key = `${path}:${st.mtimeMs}:${st.size}`
+    // .env 也可能提供回退字段，因此缓存键里带上它的 mtime/size
+    const envFile = join(process.cwd(), '.env')
+    let envKey = ''
+    if (existsSync(envFile)) {
+      try {
+        const es = statSync(envFile)
+        envKey = `:${es.mtimeMs}:${es.size}`
+      } catch {
+        /* 忽略 */
+      }
+    }
+    if (configCache && configCache.path === path && configCache.key === key + envKey) {
+      return structuredClone(configCache.cfg)
+    }
     const raw = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
     const cfg = mergeDefaults(DEFAULTS, raw)
     cfg.analyzer.strategies = normalizeStrategies(cfg.analyzer.strategies)
@@ -236,7 +289,8 @@ export function loadConfig(): AppConfig {
     // 注入抓取通道（httpClient 不依赖 electron，故由这里把配置值推进 channel.ts 的纯状态）。
     // loadConfig() 被调度器每轮调用，因此设置页改动即时生效，无需重启。
     setFetchChannel(cfg.fetch.channel)
-    return cfg
+    configCache = { path, key: key + envKey, cfg: structuredClone(cfg) }
+    return structuredClone(cfg)
   } catch (e) {
     console.error(`[config] 读取失败 ${path}，回退默认配置:`, (e as Error).message)
     setFetchChannel('node')
@@ -248,5 +302,6 @@ export function saveConfig(cfg: AppConfig): void {
   const path = configPath()
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, JSON.stringify(cfg, null, 2), 'utf8')
+  configCache = null // 下一次 loadConfig 重新读取（并拿到新 mtime）
   setFetchChannel(cfg.fetch.channel) // 保存后立刻生效（不必等下一次轮询）
 }

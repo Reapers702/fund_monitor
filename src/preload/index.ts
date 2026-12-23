@@ -46,6 +46,8 @@ const api: FundApi = {
   positionSetTarget: (code: string, targetPct: number | null): Promise<boolean> =>
     ipcRenderer.invoke('position:setTarget', code, targetPct),
   portfolioAnalysis: (): Promise<PortfolioAnalysis> => ipcRenderer.invoke('portfolio:analysis'),
+  portfolioGetPlan: (): Promise<PortfolioPlan | null> => ipcRenderer.invoke('portfolio:getPlan'),
+  portfolioGeneratePlan: (): Promise<PortfolioPlan> => ipcRenderer.invoke('portfolio:generatePlan'),
 
   newsRecent: (limit?: number): Promise<NewsRow[]> => ipcRenderer.invoke('news:recent', limit),
 

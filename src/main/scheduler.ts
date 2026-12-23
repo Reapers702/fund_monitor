@@ -6,12 +6,11 @@
 //  收盘后（analyzer.minutes，默认 35 → 15:35，仅交易日）：全部基金 AI 分析 + 非 hold 通知
 // 所有任务均带防重跑标记；交易日判断见 scheduler/time.ts
 import { loadConfig } from './config'
-import { createPool, createAiFundPool, ensureSchemaOnce } from './storage/db'
+import { getSharedPool, getSharedAiFundPool, ensureSchemaOnce } from './storage/db'
 import { reconcileKlinesCore, sampleEstimatesCore } from './quotes'
 import { runAnalyzeAllCore } from './analyze'
 import { isTaskBusy } from './tasks'
 import { syncFund } from './fund'
-import { latestNavDate } from './storage/fundRepo'
 import { cleanupOldEstimates, recordEstimateDiffs } from './storage/estimateRepo'
 import { runAlertCheck, cleanupAlertLog } from './alerts/run'
 import { todayStr } from './quotes'
@@ -32,7 +31,15 @@ export interface SchedulerState {
   lastLog: string
 }
 
-let state: SchedulerState = { running: false, lastEstimateAt: 0, navTodayDone: false, adviceTodayDone: false, valuationTodayDone: false, klineTodayDone: false, lastLog: '未启动' }
+const state: SchedulerState = {
+  running: false,
+  lastEstimateAt: 0,
+  navTodayDone: false,
+  adviceTodayDone: false,
+  valuationTodayDone: false,
+  klineTodayDone: false,
+  lastLog: '未启动'
+}
 let timer: NodeJS.Timeout | null = null
 // 本会话已做过"今日是否已分析"DB 检查的日期（跨天感知：昨天查过的结果不影响今天）
 let adviceCheckedDate: string | null = null
@@ -50,17 +57,21 @@ let lastKlineRunAt = 0
 /** 是否已确认目标交易日净值（所有用户自选基金并集都出净值才算，多用户 M9）。
  *  交易日目标=today；非交易日目标=最近交易日（周五净值周六凌晨公布是常态，周六盘后也要补） */
 async function navTodayConfirmed(pool: Pool, targetDate: string): Promise<boolean> {
-  const funds = await pool.query<{ fund_code: string }>(
-    `SELECT DISTINCT f.fund_code
-     FROM user_fund uf JOIN fund_basic f ON f.fund_code = uf.fund_code
-     WHERE uf.is_active = 1`
+  // 一条 SQL 比较所有活跃基金的最新净值日期（原先逐基金查询 = N 次往返）
+  const r = await pool.query<{ missing: number }>(
+    `SELECT count(*)::int AS missing
+     FROM (
+       SELECT DISTINCT uf.fund_code
+       FROM user_fund uf JOIN fund_basic f ON f.fund_code = uf.fund_code
+       WHERE uf.is_active = 1
+     ) f
+     LEFT JOIN LATERAL (
+       SELECT max(trade_date) AS d FROM fund_nav_daily n WHERE n.fund_code = f.fund_code
+     ) n ON true
+     WHERE n.d IS NULL OR n.d < $1::date`,
+    [targetDate]
   )
-  if (funds.rows.length === 0) return true // 无自选基金视为完成
-  for (const f of funds.rows) {
-    const d = await latestNavDate(pool, f.fund_code)
-    if (!d || d < targetDate) return false
-  }
-  return true
+  return (r.rows[0]?.missing ?? 0) === 0
 }
 
 /** 净值增量：对全局活跃基金（所有用户自选并集，去重）串行 syncFund（净值增量 + 持仓缺失补拉；
@@ -75,7 +86,9 @@ async function runNavDaily(pool: Pool): Promise<{ done: number; total: number }>
   let done = 0
   for (const f of funds.rows) {
     try {
-      await syncFund(pool, f.fund_code, (s) => console.log(`[scheduler] ${s}`), { skipDetailIfKnown: true })
+      await syncFund(pool, f.fund_code, (s) => console.log(`[scheduler] ${s}`), {
+        skipDetailIfKnown: true
+      })
       done++
     } catch (e) {
       console.error(`[scheduler] ${f.fund_code} 净值增量失败: ${(e as Error).message}`)
@@ -84,13 +97,13 @@ async function runNavDaily(pool: Pool): Promise<{ done: number; total: number }>
   return { done, total: funds.rows.length }
 }
 
-async function tick(): Promise<void> {
+async function tickBody(): Promise<void> {
   const cfg = loadConfig()
   // 交易日判断：腾讯交易日历为主（含节假日/调休），接口失败降级静态休市表。
   // 估值采样/AI 分析仅交易日执行；净值增量交易日与非交易日盘后都执行（T+1 公布，周五净值周六凌晨出）
   const trading = await isTradingDayCal()
   const m = nowMinutes()
-  const pool = createPool(cfg)
+  const pool = getSharedPool(cfg)
 
   try {
     // 每 30s 一次 tick：建表只需成功一次（ensureSchemaOnce 按库记忆，失败不缓存），
@@ -102,13 +115,17 @@ async function tick(): Promise<void> {
     {
       const today = todayStr()
       if (valuationCheckedDate !== today) {
-        const rCheck = await pool.query('SELECT 1 FROM index_valuation WHERE trade_date = $1 LIMIT 1', [today])
+        const rCheck = await pool.query(
+          'SELECT 1 FROM index_valuation WHERE trade_date = $1 LIMIT 1',
+          [today]
+        )
         state.valuationTodayDone = rCheck.rows.length > 0
         valuationCheckedDate = today
       }
       if (!state.valuationTodayDone && m >= 15 * 60) {
         try {
-          const { fetchIndexValuations, storeIndexValuations } = await import('./crawler/indexValuation')
+          const { fetchIndexValuations, storeIndexValuations } =
+            await import('./crawler/indexValuation')
           const items = await fetchIndexValuations()
           const stored = await storeIndexValuations(pool, today, items)
           state.valuationTodayDone = stored > 0
@@ -133,14 +150,14 @@ async function tick(): Promise<void> {
         if (r.errors > 0) logWarn(`[scheduler] 估值采样失败 ${r.errors} 条`)
         // 采样后立刻检查估值类提醒（阈值/盘中止盈止损）：估算大幅异动时当天只推一次
         if (cfg.alerts.enabled) {
-          const aiFundPool = createAiFundPool(cfg)
+          const aiFundPool = getSharedAiFundPool(cfg)
           try {
             const a = await runAlertCheck(pool, aiFundPool, cfg, 'intraday')
             if (a.notified > 0) state.lastLog += `，盘中提醒 ${a.notified} 条`
           } catch (e) {
             logWarn(`[scheduler] 盘中提醒检查失败: ${(e as Error).message}`)
           } finally {
-            await aiFundPool.end().catch(() => {})
+            // 共享连接池，不在此处关闭
           }
         }
       }
@@ -180,7 +197,9 @@ async function tick(): Promise<void> {
                 logInfo(`[scheduler] ${state.lastLog}`)
               }
             } else {
-              logInfo(`[scheduler] 日K 校正待重试：${k.need}/${k.total} 只还没拿到最近交易日官方日K`)
+              logInfo(
+                `[scheduler] 日K 校正待重试：${k.need}/${k.total} 只还没拿到最近交易日官方日K`
+              )
             }
           } catch (e) {
             logWarn(`[scheduler] 日K 校正失败: ${(e as Error).message}`)
@@ -205,7 +224,9 @@ async function tick(): Promise<void> {
             const r = await runNavDaily(pool)
             const confirmed = await navTodayConfirmed(pool, target)
             state.lastLog = `净值增量 ${r.done}/${r.total}${
-              confirmed ? `（${target} 净值已确认）` : `（等待公布，${Math.round(intervalMs / 60_000)} 分钟后重试）`
+              confirmed
+                ? `（${target} 净值已确认）`
+                : `（等待公布，${Math.round(intervalMs / 60_000)} 分钟后重试）`
             }`
             console.log(`[scheduler] ${state.lastLog}`)
             if (confirmed || m >= 22 * 60) state.navTodayDone = true
@@ -220,7 +241,7 @@ async function tick(): Promise<void> {
             }
             // 净值确认后检查收盘类提醒：净值异动 / 估值失真 / 止盈止损 / 重仓股负面新闻
             if (cfg.alerts.enabled) {
-              const aiFundPool = createAiFundPool(cfg)
+              const aiFundPool = getSharedAiFundPool(cfg)
               try {
                 const a = await runAlertCheck(pool, aiFundPool, cfg, 'close')
                 if (a.notified > 0) {
@@ -229,8 +250,6 @@ async function tick(): Promise<void> {
                 }
               } catch (e) {
                 logWarn(`[scheduler] 收盘提醒检查失败: ${(e as Error).message}`)
-              } finally {
-                await aiFundPool.end().catch(() => {})
               }
             }
             try {
@@ -254,10 +273,16 @@ async function tick(): Promise<void> {
       //    - 重启/重新打开应用不重复补跑（记录仍在则跳过）；
       //    - 托盘常驻跨天后自动失效（次日重新查库，修复原内存标记不重置导致第二天不分析的问题）；
       //    - 手动触发（GUI/CLI）不走此分支，随时可再分析。
-      if (trading && !state.adviceTodayDone && m >= 15 * 60 + (Number(cfg.analyzer.minutes) || 35)) {
+      if (
+        trading &&
+        !state.adviceTodayDone &&
+        m >= 15 * 60 + (Number(cfg.analyzer.minutes) || 35)
+      ) {
         const today = todayStr()
         if (adviceCheckedDate !== today) {
-          const r = await pool.query('SELECT 1 FROM ds_advice WHERE trade_date = $1 LIMIT 1', [today])
+          const r = await pool.query('SELECT 1 FROM ds_advice WHERE trade_date = $1 LIMIT 1', [
+            today
+          ])
           state.adviceTodayDone = r.rows.length > 0
           adviceCheckedDate = today
           if (state.adviceTodayDone) {
@@ -266,7 +291,7 @@ async function tick(): Promise<void> {
           }
         }
         if (!state.adviceTodayDone) {
-          const aiFundPool = createAiFundPool(cfg)
+          const aiFundPool = getSharedAiFundPool(cfg)
           try {
             const r = await runAnalyzeAllCore(pool, aiFundPool, true) // 逐基金跳过今日已分析
             state.lastLog = `AI 分析 ${r.done}/${r.total}（通知 ${r.notified}）`
@@ -281,7 +306,7 @@ async function tick(): Promise<void> {
               console.error(`[scheduler] AI 分析失败: ${(e as Error).message}`)
             }
           } finally {
-            await aiFundPool.end().catch(() => {})
+            // 共享连接池，不在此处关闭
           }
         }
       }
@@ -296,7 +321,19 @@ async function tick(): Promise<void> {
   } catch (e) {
     console.error(`[scheduler] tick 异常: ${(e as Error).message}`)
   } finally {
-    await pool.end().catch(() => {})
+    // 共享连接池由 storage/db.ts 管理，不随单次 tick 关闭
+  }
+}
+
+// 防重入：AI 分析/行情采集可能耗时数分钟，30s 一次的 tick 不能再并发进来跑第二轮
+let tickRunning = false
+async function tick(): Promise<void> {
+  if (tickRunning) return
+  tickRunning = true
+  try {
+    await tickBody()
+  } finally {
+    tickRunning = false
   }
 }
 

@@ -187,22 +187,33 @@ export async function latestHoldings(pool: Pool, code: string): Promise<{ report
   )
   if (r.rows.length === 0) return { reportDate: null, rows: [] }
   const reportDate = dateOnly(r.rows[0].report_date)
+  const codes = [...new Set(r.rows.map((x) => x.stock_code).filter((x): x is string => Boolean(x)))]
 
-  const out: HoldingWithStock[] = []
-  for (const row of r.rows) {
-    if (!row.stock_code) {
-      out.push({ rank: row.rank, stockCode: null, stockName: row.stock_name, weight: row.weight === null ? null : Number(row.weight), lastClose: null, lastPct: null, klineCount: 0 })
-      continue
-    }
-    // 近 10 个交易日收盘（首尾）
-    const k = await pool.query<{ close: string }>(
-      `SELECT close FROM stock_daily WHERE stock_code = $1 ORDER BY trade_date DESC LIMIT 10`,
-      [row.stock_code]
+  // 一次查询取全部重仓股各自最近 10 个交易日收盘价（原先逐只查 = 最多 10 次往返）
+  const closesByStock = new Map<string, number[]>()
+  if (codes.length > 0) {
+    const k = await pool.query<{ stock_code: string; close: string }>(
+      `SELECT stock_code, close FROM (
+         SELECT stock_code, close,
+                row_number() OVER (PARTITION BY stock_code ORDER BY trade_date DESC) AS rn
+         FROM stock_daily WHERE stock_code = ANY($1)
+       ) t WHERE rn <= 10 ORDER BY stock_code, rn`,
+      [codes]
     )
-    const closes = k.rows.map((x) => Number(x.close))
+    for (const row of k.rows) {
+      const arr = closesByStock.get(row.stock_code) ?? []
+      arr.push(Number(row.close))
+      closesByStock.set(row.stock_code, arr)
+    }
+  }
+
+  const out: HoldingWithStock[] = r.rows.map((row) => {
+    const closes = row.stock_code ? (closesByStock.get(row.stock_code) ?? []) : []
     const klineCount = closes.length
-    const lastPct = klineCount >= 2 && closes[0] !== 0 ? ((closes[0] - closes[closes.length - 1]) / closes[closes.length - 1]) * 100 : null
-    out.push({
+    const lastPct = klineCount >= 2 && closes[closes.length - 1] !== 0
+      ? ((closes[0] - closes[closes.length - 1]) / closes[closes.length - 1]) * 100
+      : null
+    return {
       rank: row.rank,
       stockCode: row.stock_code,
       stockName: row.stock_name,
@@ -210,8 +221,8 @@ export async function latestHoldings(pool: Pool, code: string): Promise<{ report
       lastClose: closes[0] ?? null,
       lastPct,
       klineCount
-    })
-  }
+    }
+  })
   return { reportDate, rows: out }
 }
 

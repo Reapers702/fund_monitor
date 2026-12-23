@@ -25,6 +25,9 @@ const loading = ref(true)
 const profile = ref<FundProfile>({ buyFeePct: 0, sellFeePct: 0, marketBudget: 0 })
 /** 组合视角（跨基金重仓股重叠/集中度/相关性）；由 main/portfolio/portfolio.ts 计算 */
 const portfolio = ref<PortfolioAnalysis | null>(null)
+/** AI 组合全局配置建议（全池统筹，未来2~4周目标权重） */
+const portfolioPlan = ref<PortfolioPlan | null>(null)
+const planLoading = ref(false)
 /** 资金计划与闲钱（main/position/position.ts computeCapitalSummary） */
 const capital = ref<CapitalSummary | null>(null)
 /** 目标仓位与缺口（position.ts listFundTargets）：含尚未建仓的基金 */
@@ -63,14 +66,24 @@ const form = ref<TradeInput & { rawDate: number | null }>({
 async function load(): Promise<void> {
   loading.value = true
   try {
-    positions.value = await window.api.positionList()
-    profile.value = await window.api.positionProfile()
+    // 互不依赖的接口并行请求（原实现 7 次串行 IPC，切页面等待明显）
+    const [posList, prof, cap, funds, targets, analysis, plan] = await Promise.all([
+      window.api.positionList(),
+      window.api.positionProfile(),
+      window.api.positionCapital(),
+      window.api.fundsList(),
+      window.api.positionTargets(),
+      window.api.portfolioAnalysis(),
+      window.api.portfolioGetPlan()
+    ])
+    positions.value = posList
+    profile.value = prof
     // 资金计划：预算 + 已投入 + 闲钱（闲钱 = 预算 − 已投入本金，见 computeCapitalSummary）
-    capital.value = await window.api.positionCapital()
-    budgetInput.value = capital.value.marketBudget > 0 ? capital.value.marketBudget : null
+    capital.value = cap
+    budgetInput.value = cap.marketBudget > 0 ? cap.marketBudget : null
     // 目标仓位（含未建仓的基金：用户往往先设目标再分批买入）
-    await loadTargets()
-    const funds = await window.api.fundsList()
+    fundTargets.value = targets
+    targetDraft.value = Object.fromEntries(targets.targets.map((t) => [t.fundCode, t.targetPct]))
     formFunds.value = funds
       .filter((f) => f.isActive === 1)
       .map((f) => ({
@@ -80,13 +93,11 @@ async function load(): Promise<void> {
         name: f.name,
         code: f.code
       }))
-    // 逐基金加载交易明细（并挂载当前汇总）
-    tradesByFund.value = {}
-    for (const p of positions.value) {
-      const d = await window.api.positionDetail(p.fundCode)
-      tradesByFund.value[p.fundCode] = d.trades
-    }
-    portfolio.value = await window.api.portfolioAnalysis()
+    // 逐基金交易明细并行加载（共享连接池，不再串行建池）
+    const details = await Promise.all(posList.map((p) => window.api.positionDetail(p.fundCode)))
+    tradesByFund.value = Object.fromEntries(posList.map((p, i) => [p.fundCode, details[i].trades]))
+    portfolio.value = analysis
+    portfolioPlan.value = plan
   } catch (e) {
     message.error(`加载持仓失败: ${(e as Error).message}`)
   } finally {
@@ -178,6 +189,32 @@ async function removeTrade(id: number): Promise<void> {
     message.error(`删除失败: ${(e as Error).message}`)
   }
 }
+
+/** 生成 AI 全局组合建议（会调用一次 LLM，按当前全部自选/持仓做组合层面配置） */
+async function generatePlan(): Promise<void> {
+  planLoading.value = true
+  try {
+    portfolioPlan.value = await window.api.portfolioGeneratePlan()
+    message.success('AI 组合配置建议已生成')
+  } catch (e) {
+    message.error(`生成组合建议失败: ${(e as Error).message}`)
+  } finally {
+    planLoading.value = false
+  }
+}
+function planActionText(a: PortfolioPlanItem['action']): string {
+  if (a === 'buy') return '买入/加仓'
+  if (a === 'sell') return '卖出/减仓'
+  return '持有不动'
+}
+function planActionClass(a: PortfolioPlanItem['action']): string {
+  if (a === 'buy') return 'up'
+  if (a === 'sell') return 'down'
+  return 'muted'
+}
+const planFeeWarnings = computed(() =>
+  (portfolioPlan.value?.items ?? []).filter((x) => x.feeWarning)
+)
 
 async function saveProfile(): Promise<void> {
   try {
@@ -331,6 +368,77 @@ onMounted(load)
       <p v-else class="muted-line">
         未设置计划投入金额。填写后，本页会按已录入的持仓自动算出剩余闲钱，并把这个资金约束一并交给
         AI ——避免出现"建议加仓但你没有钱"的建议。
+      </p>
+    </n-card>
+
+    <n-card title="AI 组合配置建议（全局统筹）" class="card">
+      <template #header-extra>
+        <n-button size="small" type="primary" :loading="planLoading" @click="generatePlan">
+          {{ portfolioPlan ? '重新生成（调用 AI）' : '生成 AI 组合建议' }}
+        </n-button>
+      </template>
+      <template v-if="portfolioPlan">
+        <div class="plan-meta">
+          生成时间 {{ fmtTime(portfolioPlan.createdAt) }} · 资金口径
+          {{ fmtMoney(portfolioPlan.totalCapital) }} 元（{{
+            portfolioPlan.capitalBasis === 'budget' ? '计划投入' : '当前市值'
+          }}） · 目标现金 {{ fmtPctPlain(portfolioPlan.cashPct) }}（{{
+            fmtMoney(portfolioPlan.cashAmount)
+          }}
+          元）
+        </div>
+        <p class="plan-view"><strong>市场判断：</strong>{{ portfolioPlan.marketView }}</p>
+        <p class="plan-reason">{{ portfolioPlan.reason }}</p>
+        <n-alert
+          v-if="planFeeWarnings.length > 0"
+          type="warning"
+          :bordered="false"
+          class="portfolio-alert"
+        >
+          有 {{ planFeeWarnings.length }} 只基金建议卖出但近 7 天有买入：立即卖出会收 1.5%
+          赎回费，非止损/重大利空建议满 7 天后再卖。
+        </n-alert>
+        <n-table size="small" :bordered="false">
+          <thead>
+            <tr>
+              <th>基金</th>
+              <th>目标占比</th>
+              <th>当前占比</th>
+              <th>目标金额</th>
+              <th>差额</th>
+              <th>建议</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="it in portfolioPlan.items" :key="it.code">
+              <td class="fund-cell">
+                <div class="fund-name">{{ it.name }}</div>
+                <div class="fund-code">{{ it.code }}</div>
+              </td>
+              <td>{{ fmtPctPlain(it.targetPct) }}</td>
+              <td>{{ fmtPctPlain(it.currentPct) }}</td>
+              <td>{{ fmtMoney(it.targetAmount) }}</td>
+              <td :class="pctClass(it.deltaAmount)">
+                {{ it.deltaAmount >= 0 ? '+' : '' }}{{ fmtMoney(it.deltaAmount) }}
+              </td>
+              <td>
+                <span class="plan-action" :class="planActionClass(it.action)">{{
+                  planActionText(it.action)
+                }}</span>
+                <div v-if="it.feeWarning" class="plan-fee-warn">{{ it.feeWarning }}</div>
+              </td>
+            </tr>
+          </tbody>
+        </n-table>
+        <p class="plan-summary">{{ portfolioPlan.summary }}</p>
+        <p class="muted-line">
+          建议按双周/月度节奏执行；不要每天跟着逐基金建议频繁改仓，除非触发止损 / 跌破 20 日线 /
+          重大利空。
+        </p>
+      </template>
+      <p v-else class="muted-line">
+        让 AI 一次性看全部自选基金的趋势、估值、新闻与当前持仓，给出未来 2~4
+        周的全局目标权重（含现金，考虑 7 天内 1.5% 赎回费）。点击右上角「生成 AI 组合建议」。
       </p>
     </n-card>
 
@@ -882,6 +990,42 @@ onMounted(load)
   border-radius: 3px;
   background: var(--action-color, rgba(128, 128, 128, 0.12));
   color: var(--text-color-2);
+}
+
+.plan-meta {
+  font-size: 12px;
+  color: var(--text-color-3);
+  margin-bottom: 8px;
+}
+
+.plan-view {
+  margin: 6px 0 4px;
+  font-size: 13px;
+}
+
+.plan-reason {
+  margin: 0 0 10px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--text-color-2);
+}
+
+.plan-summary {
+  margin: 10px 0 4px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.plan-action {
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.plan-fee-warn {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #d97706;
 }
 
 .portfolio-hint {

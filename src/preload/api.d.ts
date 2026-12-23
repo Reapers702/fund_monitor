@@ -562,6 +562,35 @@ interface CrawlStats {
   calendar: { tencentBackoffUntil: number | null; cachedDays: number }
 }
 
+/** AI 组合全局配置建议（未来 2~4 周目标权重，含现金；由 portfolioPlan.ts 生成） */
+interface PortfolioPlanItem {
+  code: string
+  name: string
+  targetPct: number
+  targetAmount: number
+  currentValue: number
+  currentPct: number
+  deltaAmount: number
+  action: 'buy' | 'sell' | 'hold'
+  feeWarning: string | null
+}
+
+interface PortfolioPlan {
+  id: number | null
+  tradeDate: string
+  createdAt: string
+  model: string
+  totalCapital: number
+  capitalBasis: 'budget' | 'marketValue'
+  cashPct: number
+  cashAmount: number
+  currentCash: number
+  items: PortfolioPlanItem[]
+  marketView: string
+  reason: string
+  summary: string
+}
+
 /** 应用日志行（logger.ts 内存环形缓冲；与日志文件同源） */
 interface LogEntry {
   ts: number
@@ -626,6 +655,8 @@ interface FundApi {
   positionTargets: () => Promise<{ budget: number; targets: FundTarget[] }>
   positionSetTarget: (code: string, targetPct: number | null) => Promise<boolean>
   portfolioAnalysis: () => Promise<PortfolioAnalysis>
+  portfolioGetPlan: () => Promise<PortfolioPlan | null>
+  portfolioGeneratePlan: () => Promise<PortfolioPlan>
   newsRecent: (limit?: number) => Promise<NewsRow[]>
   configGet: () => Promise<AppConfig>
   strategiesList: () => Promise<StrategyMeta[]>
