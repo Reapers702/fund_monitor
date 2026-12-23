@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, computed, h } from 'vue'
+import { ref, onMounted, computed, watch, h } from 'vue'
 import {
   NCard,
   NTable,
@@ -15,6 +15,9 @@ import {
   NFormItem,
   NAlert,
   NProgress,
+  NTabs,
+  NTabPane,
+  NPagination,
   useMessage
 } from 'naive-ui'
 
@@ -22,6 +25,11 @@ const message = useMessage()
 const positions = ref<PositionSummary[]>([])
 const tradesByFund = ref<Record<string, TradeRow[]>>({})
 const loading = ref(true)
+/** 交易记录 Tab：筛选 + 分页（避免记录越来越多后一次性铺满页面） */
+const TRADE_PAGE_SIZE = 20
+const tradeFundFilter = ref<string | null>(null)
+const tradeTypeFilter = ref<'all' | 'buy' | 'sell'>('all')
+const tradePage = ref(1)
 const profile = ref<FundProfile>({ buyFeePct: 0, sellFeePct: 0, marketBudget: 0 })
 /** 组合视角（跨基金重仓股重叠/集中度/相关性）；由 main/portfolio/portfolio.ts 计算 */
 const portfolio = ref<PortfolioAnalysis | null>(null)
@@ -61,6 +69,17 @@ const form = ref<TradeInput & { rawDate: number | null }>({
   tradeDate: new Date().toISOString(),
   rawDate: Date.now(),
   note: ''
+})
+
+/** 录入表单实时金额预览：份额 × 成交净值 = 成交金额，再按买卖方向加减手续费 */
+const tradePreview = computed(() => {
+  const shares = Number(form.value.shares) || 0
+  const price = Number(form.value.price) || 0
+  const fee = Number(form.value.fee) || 0
+  const gross = shares * price
+  const isBuy = form.value.tradeType === 'buy'
+  const total = isBuy ? gross + fee : gross - fee
+  return { shares, price, fee, gross, isBuy, total, ready: shares > 0 && price > 0 }
 })
 
 async function load(): Promise<void> {
@@ -104,6 +123,49 @@ async function load(): Promise<void> {
     loading.value = false
   }
 }
+
+interface FlatTradeRow extends TradeRow {
+  fundCode: string
+  fundName: string
+}
+/** 所有基金交易明细合并后按时间倒序（交易记录 Tab 用，避免按基金分组无限变长） */
+const allTrades = computed<FlatTradeRow[]>(() => {
+  const nameMap = new Map(positions.value.map((p) => [p.fundCode, p.fundName ?? p.fundCode]))
+  const rows: FlatTradeRow[] = []
+  for (const [code, list] of Object.entries(tradesByFund.value)) {
+    for (const t of list) rows.push({ ...t, fundCode: code, fundName: nameMap.get(code) ?? code })
+  }
+  return rows.sort(
+    (a, b) => new Date(b.tradeDate).getTime() - new Date(a.tradeDate).getTime() || b.id - a.id
+  )
+})
+const tradeFundOptions = computed(() =>
+  positions.value.map((p) => ({
+    label: `${p.fundName ?? p.fundCode}（${p.fundCode}）`,
+    value: p.fundCode
+  }))
+)
+const filteredTrades = computed(() =>
+  allTrades.value.filter(
+    (t) =>
+      (!tradeFundFilter.value || t.fundCode === tradeFundFilter.value) &&
+      (tradeTypeFilter.value === 'all' || t.tradeType === tradeTypeFilter.value)
+  )
+)
+const pagedTrades = computed(() => {
+  const start = (tradePage.value - 1) * TRADE_PAGE_SIZE
+  return filteredTrades.value.slice(start, start + TRADE_PAGE_SIZE)
+})
+watch([tradeFundFilter, tradeTypeFilter], () => {
+  tradePage.value = 1
+})
+watch(
+  () => filteredTrades.value.length,
+  (len) => {
+    const maxPage = Math.max(1, Math.ceil(len / TRADE_PAGE_SIZE))
+    if (tradePage.value > maxPage) tradePage.value = maxPage
+  }
+)
 
 const totalValue = computed(() => positions.value.reduce((s, p) => s + (p.marketValue ?? 0), 0))
 const totalCost = computed(() => positions.value.reduce((s, p) => s + p.totalCost, 0))
@@ -302,586 +364,687 @@ onMounted(load)
 
 <template>
   <div class="position-view">
-    <n-card title="资金计划" class="card">
-      <template #header-extra>
-        <span class="muted-line">闲钱 = 计划投入 − 已投入本金；AI 建议加仓时会受此约束</span>
-      </template>
+    <n-tabs type="line" default-value="overview" class="position-tabs">
+      <n-tab-pane name="overview" tab="持仓总览">
+        <n-card title="资金计划" class="card">
+          <template #header-extra>
+            <span class="muted-line">闲钱 = 计划投入 − 已投入本金；AI 建议加仓时会受此约束</span>
+          </template>
 
-      <div class="plan-row">
-        <span class="plan-label">计划投入基金市场</span>
-        <n-input-number
-          v-model:value="budgetInput"
-          :min="0"
-          :step="1000"
-          :show-button="false"
-          placeholder="如 100000"
-          class="plan-input"
-        />
-        <span class="plan-unit">元</span>
-        <n-button size="small" type="primary" secondary @click="saveBudget">保存</n-button>
-      </div>
+          <div class="plan-row">
+            <span class="plan-label">计划投入基金市场</span>
+            <n-input-number
+              v-model:value="budgetInput"
+              :min="0"
+              :step="1000"
+              :show-button="false"
+              placeholder="如 100000"
+              class="plan-input"
+            />
+            <span class="plan-unit">元</span>
+            <n-button size="small" type="primary" secondary @click="saveBudget">保存</n-button>
+          </div>
 
-      <template v-if="capital && capital.marketBudget > 0">
-        <div class="totals">
-          <div class="total-item">
-            <div class="total-label">计划投入</div>
-            <div class="total-value">{{ fmtMoney(capital.marketBudget) }}</div>
-          </div>
-          <div class="total-item">
-            <div class="total-label">已投入本金</div>
-            <div class="total-value">{{ fmtMoney(capital.investedCost) }}</div>
-          </div>
-          <div class="total-item">
-            <div class="total-label">当前市值</div>
-            <div class="total-value">{{ fmtMoney(capital.marketValue) }}</div>
-          </div>
-          <div class="total-item">
-            <div class="total-label">剩余闲钱</div>
-            <div class="total-value" :class="pctClass(capital.spareCash)">
-              {{ fmtMoney(capital.spareCash) }}
+          <template v-if="capital && capital.marketBudget > 0">
+            <div class="totals">
+              <div class="total-item">
+                <div class="total-label">计划投入</div>
+                <div class="total-value">{{ fmtMoney(capital.marketBudget) }}</div>
+              </div>
+              <div class="total-item">
+                <div class="total-label">已投入本金</div>
+                <div class="total-value">{{ fmtMoney(capital.investedCost) }}</div>
+              </div>
+              <div class="total-item">
+                <div class="total-label">当前市值</div>
+                <div class="total-value">{{ fmtMoney(capital.marketValue) }}</div>
+              </div>
+              <div class="total-item">
+                <div class="total-label">剩余闲钱</div>
+                <div class="total-value" :class="pctClass(capital.spareCash)">
+                  {{ fmtMoney(capital.spareCash) }}
+                </div>
+              </div>
+              <div class="total-item">
+                <div class="total-label">总资产（市值+闲钱）</div>
+                <div class="total-value">{{ fmtMoney(capital.totalAsset) }}</div>
+              </div>
+            </div>
+
+            <n-progress
+              type="line"
+              :percentage="Math.min(100, Math.max(0, capital.usedPct ?? 0))"
+              :height="14"
+              :border-radius="4"
+              :fill-color="
+                capital.spareCash !== null && capital.spareCash < 0 ? '#e5484d' : undefined
+              "
+            />
+
+            <n-alert
+              v-if="capital.spareCash !== null && capital.spareCash < 0"
+              type="warning"
+              :bordered="false"
+              class="portfolio-alert"
+            >
+              已超支 {{ fmtMoney(Math.abs(capital.spareCash)) }} 元：计划资金已全部投入，AI
+              建议不会再出现加仓。
+            </n-alert>
+          </template>
+          <p v-else class="muted-line">
+            未设置计划投入金额。填写后，本页会按已录入的持仓自动算出剩余闲钱，并把这个资金约束一并交给
+            AI ——避免出现"建议加仓但你没有钱"的建议。
+          </p>
+        </n-card>
+
+        <n-card title="持仓汇总" class="card">
+          <div class="totals">
+            <div class="total-item">
+              <div class="total-label">持仓市值</div>
+              <div class="total-value">{{ fmtMoney(totalValue) }}</div>
+            </div>
+            <div class="total-item">
+              <div class="total-label">持仓成本</div>
+              <div class="total-value">{{ fmtMoney(totalCost) }}</div>
+            </div>
+            <div class="total-item">
+              <div class="total-label">浮动盈亏</div>
+              <div class="total-value" :class="pctClass(totalPnl)">{{ fmtMoney(totalPnl) }}</div>
+            </div>
+            <div class="total-item">
+              <div class="total-label">收益率</div>
+              <div class="total-value" :class="pctClass(totalPnlPct)">
+                {{ fmtPct(totalPnlPct) }}
+              </div>
             </div>
           </div>
-          <div class="total-item">
-            <div class="total-label">总资产（市值+闲钱）</div>
-            <div class="total-value">{{ fmtMoney(capital.totalAsset) }}</div>
-          </div>
-        </div>
 
-        <n-progress
-          type="line"
-          :percentage="Math.min(100, Math.max(0, capital.usedPct ?? 0))"
-          :height="14"
-          :border-radius="4"
-          :fill-color="capital.spareCash !== null && capital.spareCash < 0 ? '#e5484d' : undefined"
-        />
+          <n-empty
+            v-if="positions.length === 0"
+            description="还没有持仓记录，点击下方「录入交易」开始"
+          />
 
-        <n-alert
-          v-if="capital.spareCash !== null && capital.spareCash < 0"
-          type="warning"
-          :bordered="false"
-          class="portfolio-alert"
-        >
-          已超支 {{ fmtMoney(Math.abs(capital.spareCash)) }} 元：计划资金已全部投入，AI
-          建议不会再出现加仓。
-        </n-alert>
-      </template>
-      <p v-else class="muted-line">
-        未设置计划投入金额。填写后，本页会按已录入的持仓自动算出剩余闲钱，并把这个资金约束一并交给
-        AI ——避免出现"建议加仓但你没有钱"的建议。
-      </p>
-    </n-card>
-
-    <n-card title="AI 组合配置建议（全局统筹）" class="card">
-      <template #header-extra>
-        <n-button size="small" type="primary" :loading="planLoading" @click="generatePlan">
-          {{ portfolioPlan ? '重新生成（调用 AI）' : '生成 AI 组合建议' }}
-        </n-button>
-      </template>
-      <template v-if="portfolioPlan">
-        <div class="plan-meta">
-          生成时间 {{ fmtTime(portfolioPlan.createdAt) }} · 资金口径
-          {{ fmtMoney(portfolioPlan.totalCapital) }} 元（{{
-            portfolioPlan.capitalBasis === 'budget' ? '计划投入' : '当前市值'
-          }}） · 目标现金 {{ fmtPctPlain(portfolioPlan.cashPct) }}（{{
-            fmtMoney(portfolioPlan.cashAmount)
-          }}
-          元）
-        </div>
-        <p class="plan-view"><strong>市场判断：</strong>{{ portfolioPlan.marketView }}</p>
-        <p class="plan-reason">{{ portfolioPlan.reason }}</p>
-        <n-alert
-          v-if="planFeeWarnings.length > 0"
-          type="warning"
-          :bordered="false"
-          class="portfolio-alert"
-        >
-          有 {{ planFeeWarnings.length }} 只基金建议卖出但近 7 天有买入：立即卖出会收 1.5%
-          赎回费，非止损/重大利空建议满 7 天后再卖。
-        </n-alert>
-        <n-table size="small" :bordered="false">
-          <thead>
-            <tr>
-              <th>基金</th>
-              <th>目标占比</th>
-              <th>当前占比</th>
-              <th>目标金额</th>
-              <th>差额</th>
-              <th>建议</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="it in portfolioPlan.items" :key="it.code">
-              <td class="fund-cell">
-                <div class="fund-name">{{ it.name }}</div>
-                <div class="fund-code">{{ it.code }}</div>
-              </td>
-              <td>{{ fmtPctPlain(it.targetPct) }}</td>
-              <td>{{ fmtPctPlain(it.currentPct) }}</td>
-              <td>{{ fmtMoney(it.targetAmount) }}</td>
-              <td :class="pctClass(it.deltaAmount)">
-                {{ it.deltaAmount >= 0 ? '+' : '' }}{{ fmtMoney(it.deltaAmount) }}
-              </td>
-              <td>
-                <span class="plan-action" :class="planActionClass(it.action)">{{
-                  planActionText(it.action)
-                }}</span>
-                <div v-if="it.feeWarning" class="plan-fee-warn">{{ it.feeWarning }}</div>
-              </td>
-            </tr>
-          </tbody>
-        </n-table>
-        <p class="plan-summary">{{ portfolioPlan.summary }}</p>
-        <p class="muted-line">
-          建议按双周/月度节奏执行；不要每天跟着逐基金建议频繁改仓，除非触发止损 / 跌破 20 日线 /
-          重大利空。
-        </p>
-      </template>
-      <p v-else class="muted-line">
-        让 AI 一次性看全部自选基金的趋势、估值、新闻与当前持仓，给出未来 2~4
-        周的全局目标权重（含现金，考虑 7 天内 1.5% 赎回费）。点击右上角「生成 AI 组合建议」。
-      </p>
-    </n-card>
-
-    <n-card title="目标仓位" class="card">
-      <template #header-extra>
-        <span class="muted-line"
-          >目标占比 = 占「计划投入」的比例；留空 = 不设目标（仍按择时逻辑判断）</span
-        >
-      </template>
-
-      <p v-if="!fundTargets || fundTargets.targets.length === 0" class="muted-line">
-        暂无启用中的自选基金。先在「我的基金」添加，再回来设目标占比。
-      </p>
-      <template v-else>
-        <n-alert
-          v-if="fundTargets.budget <= 0"
-          type="info"
-          :bordered="false"
-          class="portfolio-alert"
-        >
-          还没有「计划投入基金市场」金额，目标占比无法换算成金额。请先在上面的「资金计划」里填写。
-        </n-alert>
-        <n-alert
-          v-else-if="targetSum > 100.01"
-          type="warning"
-          :bordered="false"
-          class="portfolio-alert"
-        >
-          目标合计 {{ targetSum.toFixed(1) }}% 已超过 100%：超出计划投入的部分没有资金来源，请下调。
-        </n-alert>
-
-        <n-table size="small" :bordered="false">
-          <thead>
-            <tr>
-              <th>基金</th>
-              <th>当前市值</th>
-              <th>当前占计划</th>
-              <th>目标占计划 %</th>
-              <th>目标金额</th>
-              <th>距目标缺口</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="t in fundTargets.targets" :key="t.fundCode">
-              <td class="fund-cell">
-                <div class="fund-name">{{ t.fundName ?? t.fundCode }}</div>
-                <div class="fund-code">{{ t.fundCode }}</div>
-              </td>
-              <td>{{ fmtMoney(t.currentValue) }}</td>
-              <td>{{ fmtPctPlain(t.currentPct) }}</td>
-              <td>
-                <n-input-number
-                  v-model:value="targetDraft[t.fundCode]"
-                  :min="0"
-                  :max="100"
-                  :step="1"
-                  :show-button="false"
-                  placeholder="不设"
-                  size="small"
-                  class="target-input"
-                />
-              </td>
-              <td>{{ draftTargetAmount(t) === null ? '--' : fmtMoney(draftTargetAmount(t)) }}</td>
-              <td :class="gapClass(t.gapAmount)">{{ gapText(t.gapAmount) }}</td>
-            </tr>
-          </tbody>
-        </n-table>
-
-        <div class="target-foot">
-          <span class="muted-line">目标合计 {{ targetSum.toFixed(1) }}%</span>
-          <n-button
-            size="small"
-            type="primary"
-            secondary
-            :disabled="targetDirtyCount === 0"
-            @click="saveAllTargets"
-          >
-            保存目标占比{{ targetDirtyCount > 0 ? `（${targetDirtyCount} 处改动）` : '' }}
-          </n-button>
-        </div>
-      </template>
-    </n-card>
-
-    <n-card title="持仓汇总" class="card">
-      <div class="totals">
-        <div class="total-item">
-          <div class="total-label">持仓市值</div>
-          <div class="total-value">{{ fmtMoney(totalValue) }}</div>
-        </div>
-        <div class="total-item">
-          <div class="total-label">持仓成本</div>
-          <div class="total-value">{{ fmtMoney(totalCost) }}</div>
-        </div>
-        <div class="total-item">
-          <div class="total-label">浮动盈亏</div>
-          <div class="total-value" :class="pctClass(totalPnl)">{{ fmtMoney(totalPnl) }}</div>
-        </div>
-        <div class="total-item">
-          <div class="total-label">收益率</div>
-          <div class="total-value" :class="pctClass(totalPnlPct)">{{ fmtPct(totalPnlPct) }}</div>
-        </div>
-      </div>
-
-      <n-empty
-        v-if="positions.length === 0"
-        description="还没有持仓记录，点击下方「录入交易」开始"
-      />
-
-      <n-table v-else size="small" :bordered="false">
-        <thead>
-          <tr>
-            <th>基金</th>
-            <th>份额</th>
-            <th>平均成本</th>
-            <th>最新净值</th>
-            <th>市值</th>
-            <th>占组合</th>
-            <th>浮动盈亏</th>
-            <th>收益率</th>
-            <th>已实现盈亏</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="p in positions" :key="p.fundCode">
-            <td class="fund-cell">
-              <div class="fund-name">{{ p.fundName ?? p.fundCode }}</div>
-              <div class="fund-code">{{ p.fundCode }}</div>
-            </td>
-            <td>{{ p.shares }}</td>
-            <td>{{ p.avgCost === null ? '--' : p.avgCost.toFixed(4) }}</td>
-            <td>{{ p.latestNav === null ? '--' : p.latestNav.toFixed(4) }}</td>
-            <td>{{ fmtMoney(p.marketValue) }}</td>
-            <td>{{ fundWeight(p.fundCode) }}</td>
-            <td :class="pctClass(p.floatingPnl)">{{ fmtMoney(p.floatingPnl) }}</td>
-            <td :class="pctClass(p.pnlPct)">{{ fmtPct(p.pnlPct) }}</td>
-            <td :class="pctClass(p.realizedPnl)">{{ fmtMoney(p.realizedPnl) }}</td>
-          </tr>
-        </tbody>
-      </n-table>
-    </n-card>
-
-    <n-card title="组合视角" class="card">
-      <template #header-extra>
-        <n-space align="center" size="small">
-          <n-tag size="tiny" :bordered="false" type="info">
-            权重口径：{{ portfolio?.weightBasis === 'position' ? '按持仓市值' : '等权' }}
-          </n-tag>
-          <n-tag size="tiny" :bordered="false">前十大重仓口径</n-tag>
-        </n-space>
-      </template>
-
-      <n-empty
-        v-if="!portfolio || portfolio.fundCount === 0"
-        description="暂无自选基金，先在「我的基金」添加"
-      />
-      <template v-else>
-        <div class="totals">
-          <div class="total-item">
-            <div class="total-label">自选基金</div>
-            <div class="total-value">{{ portfolio.fundCount }}</div>
-          </div>
-          <div class="total-item">
-            <div class="total-label">已知个股暴露</div>
-            <div class="total-value">{{ portfolio.totalExposure.toFixed(2) }}%</div>
-          </div>
-          <div class="total-item">
-            <div class="total-label">涉及个股</div>
-            <div class="total-value">{{ portfolio.stockCount }}</div>
-          </div>
-          <div class="total-item">
-            <div class="total-label">Top3 集中度（占已知暴露）</div>
-            <div class="total-value">{{ portfolio.concentration.top3.toFixed(1) }}%</div>
-          </div>
-          <div class="total-item">
-            <div class="total-label">HHI</div>
-            <div class="total-value">{{ portfolio.concentration.hhi.toFixed(3) }}</div>
-          </div>
-        </div>
-
-        <n-alert
-          v-if="highStocks.length > 0"
-          type="warning"
-          :bordered="false"
-          class="portfolio-alert"
-        >
-          隐性集中度：{{
-            highStocks.map((s) => `${s.stockName ?? s.key} ${s.exposure.toFixed(1)}%`).join('、')
-          }}
-          ——单只股票在组合内合计暴露已达 {{ CONCENTRATION_WARN_PCT }}%
-          以上，多只基金很可能买的是同一批股票。
-        </n-alert>
-
-        <div class="sub-title">重仓股组合暴露（Top {{ portfolio.topStocks.length }}）</div>
-        <p v-if="portfolio.topStocks.length === 0" class="muted-line">
-          暂无重仓股数据（基金季报持仓未采集）
-        </p>
-        <n-table v-else size="small" :bordered="false">
-          <thead>
-            <tr>
-              <th>股票</th>
-              <th>组合暴露</th>
-              <th>基金数</th>
-              <th>涉及基金（组合贡献）</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="s in portfolio.topStocks" :key="s.key">
-              <td class="fund-cell">
-                <div class="fund-name">{{ s.stockName ?? s.key }}</div>
-                <div class="fund-code">{{ s.stockCode ?? '--' }}</div>
-              </td>
-              <td :class="s.high ? 'risk-high' : ''">{{ s.exposure.toFixed(2) }}%</td>
-              <td>{{ s.fundCount }}</td>
-              <td class="chips">
-                <span v-for="f in s.funds" :key="f.code" class="chip"
-                  >{{ f.name }} {{ f.contribution.toFixed(2) }}%</span
-                >
-              </td>
-            </tr>
-          </tbody>
-        </n-table>
-
-        <div class="sub-title">重仓股重叠（{{ portfolio.overlaps.length }} 对）</div>
-        <p v-if="portfolio.overlaps.length === 0" class="muted-line">
-          未发现共同重仓股（或持仓数据不足）
-        </p>
-        <n-table v-else size="small" :bordered="false">
-          <thead>
-            <tr>
-              <th>基金对</th>
-              <th>共同重仓</th>
-              <th>重叠度</th>
-              <th>共同股票（各自权重）</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="o in portfolio.overlaps" :key="o.fundA.code + o.fundB.code">
-              <td>{{ o.fundA.name }} × {{ o.fundB.name }}</td>
-              <td>{{ o.commonCount }} 只</td>
-              <td :class="o.overlapPct >= 50 ? 'risk-high' : o.overlapPct >= 25 ? 'risk-mid' : ''">
-                {{ o.overlapPct.toFixed(1) }}%
-              </td>
-              <td class="chips">
-                <span
-                  v-for="c in o.commonStocks"
-                  :key="c.stockCode ?? c.stockName ?? ''"
-                  class="chip"
-                >
-                  {{ c.stockName ?? c.stockCode }}（{{ c.weightA.toFixed(1) }}/{{
-                    c.weightB.toFixed(1)
-                  }}%）
-                </span>
-              </td>
-            </tr>
-          </tbody>
-        </n-table>
-
-        <div class="sub-title">基金相关性（日收益，需 ≥ 20 个共同交易日）</div>
-        <p v-if="portfolio.correlations.length === 0" class="muted-line">
-          共同交易日不足，暂无法计算
-        </p>
-        <n-table v-else size="small" :bordered="false">
-          <thead>
-            <tr>
-              <th>基金对</th>
-              <th>相关系数</th>
-              <th>共同交易日</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="c in portfolio.correlations" :key="c.fundA.code + c.fundB.code">
-              <td>{{ c.fundA.name }} × {{ c.fundB.name }}</td>
-              <td :class="corrClass(c.corr)">{{ c.corr.toFixed(3) }}</td>
-              <td>{{ c.commonDays }}</td>
-            </tr>
-          </tbody>
-        </n-table>
-
-        <p class="portfolio-hint">
-          暴露 = Σ（基金组合权重 × 该股在基金内权重），仅统计前十大重仓股，故合计暴露通常低于 100%。
-          重叠度 = 共同持股 min 权重和 ÷ 较小基金权重合计，越高说明两只基金持仓越像。相关系数 ≥ 0.8
-          表示同涨同跌严重、分散效果有限。
-        </p>
-      </template>
-    </n-card>
-
-    <n-card class="card">
-      <template #header>
-        <n-space align="center">
-          <span>交易记录</span>
-          <n-button size="small" type="primary" @click="showForm = !showForm">
-            {{ showForm ? '收起' : '录入交易' }}
-          </n-button>
-        </n-space>
-      </template>
-
-      <div v-if="showForm" class="trade-form">
-        <n-form
-          label-placement="left"
-          label-width="90"
-          :show-feedback="false"
-          class="trade-form-inner"
-        >
-          <n-form-item label="基金">
-            <n-select
-              v-model:value="form.fundCode"
-              :options="formFunds"
-              placeholder="选择要录入的基金"
-              filterable
-              clearable
-              :render-label="renderFundLabel"
-              popup-class="fund-select-popup"
-              class="f-field f-field-fund"
-            />
-          </n-form-item>
-          <n-form-item label="操作">
-            <n-select
-              v-model:value="form.tradeType"
-              :options="[
-                { label: '买入（加仓）', value: 'buy' },
-                { label: '卖出（减仓）', value: 'sell' }
-              ]"
-              class="f-field"
-            />
-          </n-form-item>
-          <n-form-item label="份额">
-            <n-input-number
-              v-model:value="form.shares"
-              :min="0"
-              :precision="2"
-              placeholder="如 1000.00"
-              class="f-field"
-            />
-          </n-form-item>
-          <n-form-item label="成交净值">
-            <n-input-number
-              v-model:value="form.price"
-              :min="0"
-              :precision="4"
-              placeholder="如 1.8500"
-              class="f-field"
-            />
-          </n-form-item>
-          <n-form-item label="手续费">
-            <n-input-number
-              v-model:value="form.fee"
-              :min="0"
-              :precision="2"
-              placeholder="如 1.50，可填 0"
-              class="f-field"
-            />
-          </n-form-item>
-          <n-form-item label="交易时间">
-            <n-date-picker v-model:value="form.rawDate" type="datetime" class="f-field" />
-          </n-form-item>
-          <n-form-item label="备注">
-            <n-input
-              v-model:value="form.note"
-              placeholder="可选，如：定投 / 止盈"
-              class="f-field"
-            />
-          </n-form-item>
-        </n-form>
-        <div class="trade-form-foot">
-          <n-button type="primary" @click="submit">保存交易</n-button>
-          <n-button @click="showForm = false">取消</n-button>
-        </div>
-        <n-alert type="info" :bordered="false" class="trade-form-tip">
-          份额 = 买入/卖出的基金份数；成交净值 =
-          交易当日的基金单位净值。买入按份额×净值+手续费计入成本，卖出按（净值−平均成本）×份额−手续费计已实现盈亏。
-        </n-alert>
-      </div>
-
-      <div class="trade-list">
-        <div v-if="positions.length === 0" class="no-trade">暂无交易</div>
-        <div v-for="p in positions" :key="p.fundCode" class="fund-block">
-          <div class="fund-block-head">
-            <span class="fund-name">{{ p.fundName ?? p.fundCode }}</span>
-            <span class="fund-code">{{ p.fundCode }}</span>
-          </div>
-          <n-table size="small" :bordered="false">
+          <n-table v-else size="small" :bordered="false">
             <thead>
               <tr>
-                <th>时间</th>
-                <th>类型</th>
+                <th>基金</th>
                 <th>份额</th>
-                <th>价格</th>
-                <th>手续费</th>
-                <th>备注</th>
-                <th></th>
+                <th>平均成本</th>
+                <th>最新净值</th>
+                <th>市值</th>
+                <th>占组合</th>
+                <th>浮动盈亏</th>
+                <th>收益率</th>
+                <th>已实现盈亏</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="t in tradesByFund[p.fundCode] ?? []" :key="t.id">
-                <td>{{ fmtTime(t.tradeDate) }}</td>
-                <td>
-                  <n-tag
-                    size="tiny"
-                    :type="t.tradeType === 'buy' ? 'success' : 'warning'"
-                    :bordered="false"
-                  >
-                    {{ t.tradeType === 'buy' ? '买入' : '卖出' }}
-                  </n-tag>
+              <tr v-for="p in positions" :key="p.fundCode">
+                <td class="fund-cell">
+                  <div class="fund-name">{{ p.fundName ?? p.fundCode }}</div>
+                  <div class="fund-code">{{ p.fundCode }}</div>
                 </td>
-                <td>{{ t.shares }}</td>
-                <td>{{ t.price.toFixed(4) }}</td>
-                <td>{{ t.fee.toFixed(2) }}</td>
-                <td>{{ t.note ?? '' }}</td>
-                <td>
-                  <n-button size="tiny" text type="error" @click="removeTrade(t.id)">删除</n-button>
-                </td>
+                <td>{{ p.shares }}</td>
+                <td>{{ p.avgCost === null ? '--' : p.avgCost.toFixed(4) }}</td>
+                <td>{{ p.latestNav === null ? '--' : p.latestNav.toFixed(4) }}</td>
+                <td>{{ fmtMoney(p.marketValue) }}</td>
+                <td>{{ fundWeight(p.fundCode) }}</td>
+                <td :class="pctClass(p.floatingPnl)">{{ fmtMoney(p.floatingPnl) }}</td>
+                <td :class="pctClass(p.pnlPct)">{{ fmtPct(p.pnlPct) }}</td>
+                <td :class="pctClass(p.realizedPnl)">{{ fmtMoney(p.realizedPnl) }}</td>
               </tr>
             </tbody>
           </n-table>
-        </div>
-      </div>
-    </n-card>
+        </n-card>
 
-    <n-card title="费率设置" class="card">
-      <n-space align="center">
-        <span>买入费率 %</span>
-        <n-input-number
-          v-model:value="profile.buyFeePct"
-          :min="0"
-          :precision="4"
-          style="width: 120px"
-        />
-        <span>卖出费率 %</span>
-        <n-input-number
-          v-model:value="profile.sellFeePct"
-          :min="0"
-          :precision="4"
-          style="width: 120px"
-        />
-        <n-button @click="saveProfile">保存</n-button>
-      </n-space>
-    </n-card>
+        <n-card title="费率设置" class="card">
+          <n-space align="center">
+            <span>买入费率 %</span>
+            <n-input-number
+              v-model:value="profile.buyFeePct"
+              :min="0"
+              :precision="4"
+              style="width: 120px"
+            />
+            <span>卖出费率 %</span>
+            <n-input-number
+              v-model:value="profile.sellFeePct"
+              :min="0"
+              :precision="4"
+              style="width: 120px"
+            />
+            <n-button @click="saveProfile">保存</n-button>
+          </n-space>
+        </n-card>
+      </n-tab-pane>
+      <n-tab-pane name="plan" tab="AI 组合建议">
+        <n-card title="AI 组合配置建议（全局统筹）" class="card">
+          <template #header-extra>
+            <n-button size="small" type="primary" :loading="planLoading" @click="generatePlan">
+              {{ portfolioPlan ? '重新生成（调用 AI）' : '生成 AI 组合建议' }}
+            </n-button>
+          </template>
+          <template v-if="portfolioPlan">
+            <div class="plan-meta">
+              生成时间 {{ fmtTime(portfolioPlan.createdAt) }} · 资金口径
+              {{ fmtMoney(portfolioPlan.totalCapital) }} 元（{{
+                portfolioPlan.capitalBasis === 'budget' ? '计划投入' : '当前市值'
+              }}） · 目标现金 {{ fmtPctPlain(portfolioPlan.cashPct) }}（{{
+                fmtMoney(portfolioPlan.cashAmount)
+              }}
+              元）
+            </div>
+            <p class="plan-view"><strong>市场判断：</strong>{{ portfolioPlan.marketView }}</p>
+            <p class="plan-reason">{{ portfolioPlan.reason }}</p>
+            <n-alert
+              v-if="planFeeWarnings.length > 0"
+              type="warning"
+              :bordered="false"
+              class="portfolio-alert"
+            >
+              有 {{ planFeeWarnings.length }} 只基金建议卖出但近 7 天有买入：立即卖出会收 1.5%
+              赎回费，非止损/重大利空建议满 7 天后再卖。
+            </n-alert>
+            <n-table size="small" :bordered="false">
+              <thead>
+                <tr>
+                  <th>基金</th>
+                  <th>目标占比</th>
+                  <th>当前占比</th>
+                  <th>目标金额</th>
+                  <th>差额</th>
+                  <th>建议</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="it in portfolioPlan.items" :key="it.code">
+                  <td class="fund-cell">
+                    <div class="fund-name">{{ it.name }}</div>
+                    <div class="fund-code">{{ it.code }}</div>
+                  </td>
+                  <td>{{ fmtPctPlain(it.targetPct) }}</td>
+                  <td>{{ fmtPctPlain(it.currentPct) }}</td>
+                  <td>{{ fmtMoney(it.targetAmount) }}</td>
+                  <td :class="pctClass(it.deltaAmount)">
+                    {{ it.deltaAmount >= 0 ? '+' : '' }}{{ fmtMoney(it.deltaAmount) }}
+                  </td>
+                  <td>
+                    <span class="plan-action" :class="planActionClass(it.action)">{{
+                      planActionText(it.action)
+                    }}</span>
+                    <div v-if="it.feeWarning" class="plan-fee-warn">{{ it.feeWarning }}</div>
+                  </td>
+                </tr>
+              </tbody>
+            </n-table>
+            <p class="plan-summary">{{ portfolioPlan.summary }}</p>
+            <p class="muted-line">
+              建议按双周/月度节奏执行；不要每天跟着逐基金建议频繁改仓，除非触发止损 / 跌破 20 日线 /
+              重大利空。
+            </p>
+          </template>
+          <p v-else class="muted-line">
+            让 AI 一次性看全部自选基金的趋势、估值、新闻与当前持仓，给出未来 2~4
+            周的全局目标权重（含现金，考虑 7 天内 1.5% 赎回费）。点击右上角「生成 AI 组合建议」。
+          </p>
+        </n-card>
+      </n-tab-pane>
+      <n-tab-pane name="targets" tab="目标仓位">
+        <n-card title="目标仓位" class="card">
+          <template #header-extra>
+            <span class="muted-line"
+              >目标占比 = 占「计划投入」的比例；留空 = 不设目标（仍按择时逻辑判断）</span
+            >
+          </template>
+
+          <p v-if="!fundTargets || fundTargets.targets.length === 0" class="muted-line">
+            暂无启用中的自选基金。先在「我的基金」添加，再回来设目标占比。
+          </p>
+          <template v-else>
+            <n-alert
+              v-if="fundTargets.budget <= 0"
+              type="info"
+              :bordered="false"
+              class="portfolio-alert"
+            >
+              还没有「计划投入基金市场」金额，目标占比无法换算成金额。请先在上面的「资金计划」里填写。
+            </n-alert>
+            <n-alert
+              v-else-if="targetSum > 100.01"
+              type="warning"
+              :bordered="false"
+              class="portfolio-alert"
+            >
+              目标合计 {{ targetSum.toFixed(1) }}% 已超过
+              100%：超出计划投入的部分没有资金来源，请下调。
+            </n-alert>
+
+            <n-table size="small" :bordered="false">
+              <thead>
+                <tr>
+                  <th>基金</th>
+                  <th>当前市值</th>
+                  <th>当前占计划</th>
+                  <th>目标占计划 %</th>
+                  <th>目标金额</th>
+                  <th>距目标缺口</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="t in fundTargets.targets" :key="t.fundCode">
+                  <td class="fund-cell">
+                    <div class="fund-name">{{ t.fundName ?? t.fundCode }}</div>
+                    <div class="fund-code">{{ t.fundCode }}</div>
+                  </td>
+                  <td>{{ fmtMoney(t.currentValue) }}</td>
+                  <td>{{ fmtPctPlain(t.currentPct) }}</td>
+                  <td>
+                    <n-input-number
+                      v-model:value="targetDraft[t.fundCode]"
+                      :min="0"
+                      :max="100"
+                      :step="1"
+                      :show-button="false"
+                      placeholder="不设"
+                      size="small"
+                      class="target-input"
+                    />
+                  </td>
+                  <td>
+                    {{ draftTargetAmount(t) === null ? '--' : fmtMoney(draftTargetAmount(t)) }}
+                  </td>
+                  <td :class="gapClass(t.gapAmount)">{{ gapText(t.gapAmount) }}</td>
+                </tr>
+              </tbody>
+            </n-table>
+
+            <div class="target-foot">
+              <span class="muted-line">目标合计 {{ targetSum.toFixed(1) }}%</span>
+              <n-button
+                size="small"
+                type="primary"
+                secondary
+                :disabled="targetDirtyCount === 0"
+                @click="saveAllTargets"
+              >
+                保存目标占比{{ targetDirtyCount > 0 ? `（${targetDirtyCount} 处改动）` : '' }}
+              </n-button>
+            </div>
+          </template>
+        </n-card>
+      </n-tab-pane>
+      <n-tab-pane name="portfolio" tab="组合视角">
+        <n-card title="组合视角" class="card">
+          <template #header-extra>
+            <n-space align="center" size="small">
+              <n-tag size="tiny" :bordered="false" type="info">
+                权重口径：{{ portfolio?.weightBasis === 'position' ? '按持仓市值' : '等权' }}
+              </n-tag>
+              <n-tag size="tiny" :bordered="false">前十大重仓口径</n-tag>
+            </n-space>
+          </template>
+
+          <n-empty
+            v-if="!portfolio || portfolio.fundCount === 0"
+            description="暂无自选基金，先在「我的基金」添加"
+          />
+          <template v-else>
+            <div class="totals">
+              <div class="total-item">
+                <div class="total-label">自选基金</div>
+                <div class="total-value">{{ portfolio.fundCount }}</div>
+              </div>
+              <div class="total-item">
+                <div class="total-label">已知个股暴露</div>
+                <div class="total-value">{{ portfolio.totalExposure.toFixed(2) }}%</div>
+              </div>
+              <div class="total-item">
+                <div class="total-label">涉及个股</div>
+                <div class="total-value">{{ portfolio.stockCount }}</div>
+              </div>
+              <div class="total-item">
+                <div class="total-label">Top3 集中度（占已知暴露）</div>
+                <div class="total-value">{{ portfolio.concentration.top3.toFixed(1) }}%</div>
+              </div>
+              <div class="total-item">
+                <div class="total-label">HHI</div>
+                <div class="total-value">{{ portfolio.concentration.hhi.toFixed(3) }}</div>
+              </div>
+            </div>
+
+            <n-alert
+              v-if="highStocks.length > 0"
+              type="warning"
+              :bordered="false"
+              class="portfolio-alert"
+            >
+              隐性集中度：{{
+                highStocks
+                  .map((s) => `${s.stockName ?? s.key} ${s.exposure.toFixed(1)}%`)
+                  .join('、')
+              }}
+              ——单只股票在组合内合计暴露已达 {{ CONCENTRATION_WARN_PCT }}%
+              以上，多只基金很可能买的是同一批股票。
+            </n-alert>
+
+            <div class="sub-title">重仓股组合暴露（Top {{ portfolio.topStocks.length }}）</div>
+            <p v-if="portfolio.topStocks.length === 0" class="muted-line">
+              暂无重仓股数据（基金季报持仓未采集）
+            </p>
+            <n-table v-else size="small" :bordered="false">
+              <thead>
+                <tr>
+                  <th>股票</th>
+                  <th>组合暴露</th>
+                  <th>基金数</th>
+                  <th>涉及基金（组合贡献）</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="s in portfolio.topStocks" :key="s.key">
+                  <td class="fund-cell">
+                    <div class="fund-name">{{ s.stockName ?? s.key }}</div>
+                    <div class="fund-code">{{ s.stockCode ?? '--' }}</div>
+                  </td>
+                  <td :class="s.high ? 'risk-high' : ''">{{ s.exposure.toFixed(2) }}%</td>
+                  <td>{{ s.fundCount }}</td>
+                  <td class="chips">
+                    <span v-for="f in s.funds" :key="f.code" class="chip"
+                      >{{ f.name }} {{ f.contribution.toFixed(2) }}%</span
+                    >
+                  </td>
+                </tr>
+              </tbody>
+            </n-table>
+
+            <div class="sub-title">重仓股重叠（{{ portfolio.overlaps.length }} 对）</div>
+            <p v-if="portfolio.overlaps.length === 0" class="muted-line">
+              未发现共同重仓股（或持仓数据不足）
+            </p>
+            <n-table v-else size="small" :bordered="false">
+              <thead>
+                <tr>
+                  <th>基金对</th>
+                  <th>共同重仓</th>
+                  <th>重叠度</th>
+                  <th>共同股票（各自权重）</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="o in portfolio.overlaps" :key="o.fundA.code + o.fundB.code">
+                  <td>{{ o.fundA.name }} × {{ o.fundB.name }}</td>
+                  <td>{{ o.commonCount }} 只</td>
+                  <td
+                    :class="o.overlapPct >= 50 ? 'risk-high' : o.overlapPct >= 25 ? 'risk-mid' : ''"
+                  >
+                    {{ o.overlapPct.toFixed(1) }}%
+                  </td>
+                  <td class="chips">
+                    <span
+                      v-for="c in o.commonStocks"
+                      :key="c.stockCode ?? c.stockName ?? ''"
+                      class="chip"
+                    >
+                      {{ c.stockName ?? c.stockCode }}（{{ c.weightA.toFixed(1) }}/{{
+                        c.weightB.toFixed(1)
+                      }}%）
+                    </span>
+                  </td>
+                </tr>
+              </tbody>
+            </n-table>
+
+            <div class="sub-title">基金相关性（日收益，需 ≥ 20 个共同交易日）</div>
+            <p v-if="portfolio.correlations.length === 0" class="muted-line">
+              共同交易日不足，暂无法计算
+            </p>
+            <n-table v-else size="small" :bordered="false">
+              <thead>
+                <tr>
+                  <th>基金对</th>
+                  <th>相关系数</th>
+                  <th>共同交易日</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="c in portfolio.correlations" :key="c.fundA.code + c.fundB.code">
+                  <td>{{ c.fundA.name }} × {{ c.fundB.name }}</td>
+                  <td :class="corrClass(c.corr)">{{ c.corr.toFixed(3) }}</td>
+                  <td>{{ c.commonDays }}</td>
+                </tr>
+              </tbody>
+            </n-table>
+
+            <p class="portfolio-hint">
+              暴露 = Σ（基金组合权重 × 该股在基金内权重），仅统计前十大重仓股，故合计暴露通常低于
+              100%。 重叠度 = 共同持股 min 权重和 ÷
+              较小基金权重合计，越高说明两只基金持仓越像。相关系数 ≥ 0.8
+              表示同涨同跌严重、分散效果有限。
+            </p>
+          </template>
+        </n-card>
+      </n-tab-pane>
+      <n-tab-pane name="trades" tab="交易记录">
+        <n-card title="交易记录" class="card">
+          <template #header-extra>
+            <n-space align="center" size="small">
+              <n-tag size="small" :bordered="false">共 {{ filteredTrades.length }} 条</n-tag>
+              <n-button size="small" type="primary" @click="showForm = !showForm">
+                {{ showForm ? '收起' : '录入交易' }}
+              </n-button>
+            </n-space>
+          </template>
+
+          <div v-if="showForm" class="trade-form">
+            <n-form
+              label-placement="left"
+              label-width="90"
+              :show-feedback="false"
+              class="trade-form-inner"
+            >
+              <n-form-item label="基金">
+                <n-select
+                  v-model:value="form.fundCode"
+                  :options="formFunds"
+                  placeholder="选择要录入的基金"
+                  filterable
+                  clearable
+                  :render-label="renderFundLabel"
+                  popup-class="fund-select-popup"
+                  class="f-field f-field-fund"
+                />
+              </n-form-item>
+              <n-form-item label="操作">
+                <n-select
+                  v-model:value="form.tradeType"
+                  :options="[
+                    { label: '买入（加仓）', value: 'buy' },
+                    { label: '卖出（减仓）', value: 'sell' }
+                  ]"
+                  class="f-field"
+                />
+              </n-form-item>
+              <n-form-item label="份额">
+                <n-input-number
+                  v-model:value="form.shares"
+                  :min="0"
+                  :precision="2"
+                  placeholder="如 1000.00"
+                  class="f-field"
+                />
+              </n-form-item>
+              <n-form-item label="成交净值">
+                <n-input-number
+                  v-model:value="form.price"
+                  :min="0"
+                  :precision="4"
+                  placeholder="如 1.8500"
+                  class="f-field"
+                />
+              </n-form-item>
+              <n-form-item label="手续费">
+                <n-input-number
+                  v-model:value="form.fee"
+                  :min="0"
+                  :precision="2"
+                  placeholder="如 1.50，可填 0"
+                  class="f-field"
+                />
+              </n-form-item>
+              <n-form-item label="交易时间">
+                <n-date-picker v-model:value="form.rawDate" type="datetime" class="f-field" />
+              </n-form-item>
+              <n-form-item label="备注">
+                <n-input
+                  v-model:value="form.note"
+                  placeholder="可选，如：定投 / 止盈"
+                  class="f-field"
+                />
+              </n-form-item>
+            </n-form>
+            <div class="trade-preview" :class="{ 'is-ready': tradePreview.ready }">
+              <template v-if="tradePreview.ready">
+                <span class="trade-preview-main">
+                  成交金额：{{ tradePreview.shares }} 份 × {{ tradePreview.price.toFixed(4) }} =
+                  <strong>{{ fmtMoney(tradePreview.gross) }} 元</strong>
+                </span>
+                <span class="trade-preview-sub">
+                  {{ tradePreview.isBuy ? '+' : '−' }} 手续费 {{ fmtMoney(tradePreview.fee) }} 元 →
+                  {{ tradePreview.isBuy ? '合计支出' : '预计到账' }}
+                  <strong>{{ fmtMoney(tradePreview.total) }} 元</strong>
+                </span>
+              </template>
+              <span v-else class="muted-line">输入份额和成交净值后，这里会实时显示成交金额</span>
+            </div>
+            <div class="trade-form-foot">
+              <n-button type="primary" @click="submit">保存交易</n-button>
+              <n-button @click="showForm = false">取消</n-button>
+            </div>
+            <n-alert type="info" :bordered="false" class="trade-form-tip">
+              份额 = 买入/卖出的基金份数；成交净值 =
+              交易当日的基金单位净值。买入按份额×净值+手续费计入成本，卖出按（净值−平均成本）×份额−手续费计已实现盈亏。
+            </n-alert>
+          </div>
+
+          <div class="trade-filters">
+            <n-select
+              v-model:value="tradeFundFilter"
+              :options="tradeFundOptions"
+              placeholder="全部基金"
+              clearable
+              filterable
+              size="small"
+              class="trade-filter-fund"
+            />
+            <n-select
+              v-model:value="tradeTypeFilter"
+              :options="[
+                { label: '全部类型', value: 'all' },
+                { label: '买入', value: 'buy' },
+                { label: '卖出', value: 'sell' }
+              ]"
+              size="small"
+              class="trade-filter-type"
+            />
+            <span class="muted-line">按时间倒序 · 每页 {{ TRADE_PAGE_SIZE }} 条</span>
+          </div>
+
+          <n-empty v-if="filteredTrades.length === 0" description="暂无交易记录" />
+          <template v-else>
+            <n-table size="small" :bordered="false">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>基金</th>
+                  <th>类型</th>
+                  <th>份额</th>
+                  <th>价格</th>
+                  <th>手续费</th>
+                  <th>备注</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="t in pagedTrades" :key="t.id">
+                  <td class="trade-time">{{ fmtTime(t.tradeDate) }}</td>
+                  <td class="fund-cell">
+                    <div class="fund-name">{{ t.fundName }}</div>
+                    <div class="fund-code">{{ t.fundCode }}</div>
+                  </td>
+                  <td>
+                    <n-tag
+                      size="tiny"
+                      :type="t.tradeType === 'buy' ? 'success' : 'warning'"
+                      :bordered="false"
+                    >
+                      {{ t.tradeType === 'buy' ? '买入' : '卖出' }}
+                    </n-tag>
+                  </td>
+                  <td>{{ t.shares }}</td>
+                  <td>{{ t.price.toFixed(4) }}</td>
+                  <td>{{ t.fee.toFixed(2) }}</td>
+                  <td>{{ t.note ?? '' }}</td>
+                  <td>
+                    <n-button size="tiny" text type="error" @click="removeTrade(t.id)"
+                      >删除</n-button
+                    >
+                  </td>
+                </tr>
+              </tbody>
+            </n-table>
+            <div class="trade-pager">
+              <n-pagination
+                v-model:page="tradePage"
+                :page-size="TRADE_PAGE_SIZE"
+                :item-count="filteredTrades.length"
+              />
+            </div>
+          </template>
+        </n-card>
+      </n-tab-pane>
+    </n-tabs>
   </div>
 </template>
 
 <style scoped>
+.position-tabs {
+  margin-bottom: 8px;
+}
+
+.tab-body,
+:deep(.n-tab-pane) {
+  min-width: 0;
+}
+
 .card {
   margin-bottom: 16px;
+}
+
+.trade-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 4px 0 12px;
+}
+
+.trade-filter-fund {
+  width: 260px;
+}
+
+.trade-filter-type {
+  width: 120px;
+}
+
+.trade-time {
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.trade-pager {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 12px;
 }
 
 .totals {
@@ -1078,6 +1241,27 @@ onMounted(load)
   font-size: 11px;
   color: var(--text-color-3);
   margin-top: 2px;
+}
+
+.trade-preview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 18px;
+  margin: 4px 0 10px;
+  padding: 8px 12px;
+  border-radius: 4px;
+  background: rgba(128, 128, 128, 0.08);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.trade-preview-main {
+  font-weight: 500;
+}
+
+.trade-preview-sub {
+  color: var(--text-color-2);
 }
 
 .trade-form-foot {
