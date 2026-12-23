@@ -137,6 +137,14 @@ node scripts/replay-prompt.mjs --start 2026-10-13 --end 2026-11-27 --variants de
 - 评估网格：从同一份每日决策派生「调仓频率（每日/3日/每周/双周/月频）× 趋势闸门/市场状态闸门 × 7 天锁定」，并打印各调仓相位均值（避免只挑最优相位过拟合）
 - 结论摘要：日频调仓会被 C 类短期赎回费吃掉 5~8% 收益；**双周/月度调仓 + 趋势选基/现金防守**在两段历史窗口均跑赢等权持有并显著降低回撤；新闻对结果影响不稳定（`v2n` 与 `v2` 互有胜负），仅宜作风险否决而非追涨依据
 
+## generate-icon.mjs —— 生成应用图标
+
+```bash
+node scripts/generate-icon.mjs
+```
+
+纯 Node 生成（无外部依赖）：深蓝渐变圆角底 + 递增柱状图 + 上涨趋势箭头 + AI 星芒，同时输出 `build/icon.png`（512）、`resources/icon.png`、`build/icon.ico`（16~256 多尺寸）和 `build/icon.icns`（macOS）。想换配色/比例直接改脚本顶部 `C` 与几何参数后重跑即可。
+
 ## ensure-db.js —— 创建数据库
 
 ```bash

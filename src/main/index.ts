@@ -55,7 +55,7 @@ function createWindow(): BrowserWindow {
     title: '基金监控与 AI 推荐系统',
     show: false,
     autoHideMenuBar: true,
-    ...(process.platform === 'linux' ? { icon } : {}),
+    ...(process.platform === 'darwin' ? {} : { icon }),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       sandbox: false
