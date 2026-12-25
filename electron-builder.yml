@@ -22,6 +22,8 @@ nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
 mac:
+  # 使用 ad-hoc 签名：不依赖本机钥匙串里的自签证书，别人机器上签名校验不会因证书不受信任而失败
+  identity: '-'
   entitlementsInherit: build/entitlements.mac.plist
   extendInfo:
     - NSCameraUsageDescription: Application requests access to the device's camera.
@@ -29,6 +31,8 @@ mac:
     - NSDocumentsFolderUsageDescription: Application requests access to the user's Documents folder.
     - NSDownloadsFolderUsageDescription: Application requests access to the user's Downloads folder.
   notarize: false
+  # 本地自签名证书，跳过时间戳服务器请求，避免逐文件签名时联网等待
+  timestamp: none
 dmg:
   artifactName: ${name}-${version}.${ext}
 linux:
