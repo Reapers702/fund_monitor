@@ -78,19 +78,25 @@ interface ActiveFund {
   fund_name: string
 }
 
-/** 全局活跃基金：所有用户自选的并集（去重，多人收藏同一基金只抓一次，多用户 M9） */
-async function activeFunds(pool: Pool): Promise<ActiveFund[]> {
+/** 活跃基金：默认所有用户自选的并集（去重，多人收藏同一基金只抓一次，多用户 M9）；
+ *  传 userId 时只取该用户的自选（手动刷新与调度器按当前用户执行） */
+async function activeFunds(pool: Pool, userId?: number): Promise<ActiveFund[]> {
   const r = await pool.query<ActiveFund>(
     `SELECT DISTINCT f.fund_code, f.fund_name
      FROM user_fund uf JOIN fund_basic f ON f.fund_code = uf.fund_code
-     WHERE uf.is_active = 1
-     ORDER BY f.fund_code`
+     WHERE uf.is_active = 1${userId === undefined ? '' : ' AND uf.user_id = $1'}
+     ORDER BY f.fund_code`,
+    userId === undefined ? [] : [userId]
   )
   return r.rows
 }
 
-/** 核心采集逻辑：返回结构化结果，不负责连接池生命周期 */
-export async function runQuotesCore(pool: Pool): Promise<QuotesResult> {
+/** 核心采集逻辑：返回结构化结果，不负责连接池生命周期。
+ *  opts.userId：手动刷新按当前用户执行（省略 = 所有用户并集，CLI 用） */
+export async function runQuotesCore(
+  pool: Pool,
+  opts: { userId?: number } = {}
+): Promise<QuotesResult> {
   const result: QuotesResult = {
     fundCount: 0,
     stockCount: 0,
@@ -102,7 +108,7 @@ export async function runQuotesCore(pool: Pool): Promise<QuotesResult> {
     errors: []
   }
 
-  const funds = await activeFunds(pool)
+  const funds = await activeFunds(pool, opts.userId)
   result.fundCount = funds.length
   if (funds.length === 0) return result
 
@@ -341,7 +347,10 @@ let reconciling = false
  * 收盘后日K 校正（调度器调用）：只做"官方日K 核对/校正"这一步，不碰估值/净值，也不占
  * "刷新行情/估值"任务位（避免和用户手动刷新互斥）。返回待补拉数量，调用方据此决定是否次日重试。
  */
-export async function reconcileKlinesCore(pool: Pool): Promise<{
+export async function reconcileKlinesCore(
+  pool: Pool,
+  userId?: number
+): Promise<{
   total: number
   need: number
   added: number
@@ -356,7 +365,7 @@ export async function reconcileKlinesCore(pool: Pool): Promise<{
     const removedWeekend = await cleanupWeekendStockRows(pool)
     if (removedWeekend > 0) logInfo(`[quotes] 清理周末日期的行情脏行 ${removedWeekend} 行`)
 
-    const funds = await activeFunds(pool)
+    const funds = await activeFunds(pool, userId)
     if (funds.length === 0) return { ...empty, removedWeekend }
     const stockList = await activeHoldingCodes(pool, funds)
     const errors: { code: string; message: string }[] = []
@@ -548,11 +557,12 @@ async function estimateOneFund(
   return null
 }
 
-/** 盘中高频估值采样：对全局活跃基金（所有用户自选并集，去重）做 T1/T2/T3 估值入库 */
+/** 盘中高频估值采样：对活跃基金（默认所有用户自选并集，去重；传 userId 只采该用户）做 T1/T2/T3 估值入库 */
 export async function sampleEstimatesCore(
-  pool: Pool
+  pool: Pool,
+  userId?: number
 ): Promise<{ sampled: number; errors: number }> {
-  const funds = await activeFunds(pool)
+  const funds = await activeFunds(pool, userId)
   if (funds.length === 0) return { sampled: 0, errors: 0 }
   const r = await estimateFunds(pool, funds)
   return { sampled: r.estimates.length, errors: r.errors.length }

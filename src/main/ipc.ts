@@ -36,7 +36,7 @@ import { runQuotesCore } from './quotes'
 import { runAnalyzeAllCore } from './analyze'
 import { generatePortfolioPlan, getLatestPortfolioPlan } from './portfolioPlan'
 import type { PortfolioPlan } from './portfolioPlan'
-import { getSchedulerState } from './scheduler'
+import { getSchedulerState, resetSchedulerScope } from './scheduler'
 import { taskProgressList, isTaskBusy } from './tasks'
 import type { TaskProgress } from './tasks'
 import { runAlertCheck } from './alerts/run'
@@ -144,9 +144,10 @@ export function registerIpcHandlers(): void {
     }
   })
 
-  // 切换当前用户（前端随后整页刷新）
+  // 切换当前用户（前端随后整页刷新；调度器按用户维度的当日标记一并复位）
   ipcMain.handle('user:switch', (_e, id: number): void => {
     setCurrentUserId(id)
+    resetSchedulerScope()
   })
 
   // ---------- 基金（自选按当前用户，基金数据全局共享） ----------
@@ -330,7 +331,7 @@ export function registerIpcHandlers(): void {
     try {
       await ensureSchemaOnce(pool)
       clearBenchmarkCache() // 手动刷新后基准也用最新的，避免超额收益停留在 30 分钟前的缓存
-      const r = await runQuotesCore(pool)
+      const r = await runQuotesCore(pool, { userId: getCurrentUserId() })
       return { ok: true, error: null, result: r }
     } catch (e) {
       // "已在运行"是预期的拒绝（用户重复点击），不当失败刷错误日志
@@ -349,7 +350,7 @@ export function registerIpcHandlers(): void {
     const aiFundPool = getSharedAiFundPool(cfg)
     try {
       await ensureSchemaOnce(pool)
-      const r = await runAnalyzeAllCore(pool, aiFundPool)
+      const r = await runAnalyzeAllCore(pool, aiFundPool, false, getCurrentUserId())
       return { ok: true, error: null, result: r }
     } catch (e) {
       if (isTaskBusy(e))
@@ -607,7 +608,7 @@ export function registerIpcHandlers(): void {
       await ensureSchemaOnce(pool)
       const merged: AlertRunResult = { evaluated: 0, triggered: 0, notified: 0, items: [] }
       for (const scope of ['intraday', 'close'] as const) {
-        const r = await runAlertCheck(pool, aiFundPool, cfg, scope)
+        const r = await runAlertCheck(pool, aiFundPool, cfg, scope, getCurrentUserId())
         merged.evaluated += r.evaluated
         merged.triggered += r.triggered
         merged.notified += r.notified

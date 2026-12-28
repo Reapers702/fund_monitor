@@ -2,7 +2,12 @@
 // 去重口径：(user_id, fund_code, alert_type, 交易日) 唯一，同一天同类只推一次——
 // 盘中估值每 5 分钟采样一次，没有去重会把同一件事推上百遍。
 import type { Pool } from 'pg'
-import { evaluateAlerts, isNegativeSentiment, INTRADAY_ALERT_TYPES, CLOSE_ALERT_TYPES } from './rules'
+import {
+  evaluateAlerts,
+  isNegativeSentiment,
+  INTRADAY_ALERT_TYPES,
+  CLOSE_ALERT_TYPES
+} from './rules'
 import type { AlertFundInput, AlertItem, AlertThresholds } from './rules'
 import { listFunds, estimateDiffStats, latestHoldingsBatch } from '../storage/queries'
 import { listPositions } from '../position/position'
@@ -28,8 +33,15 @@ function matchesKeyword(text: string, keywords: string[]): boolean {
 /**
  * 跑一轮提醒检查（供 scheduler / 手动触发调用）。
  * @param scope 仅用于日志区分：intraday=盘中（估值类）、close=盘后（净值/亏损/新闻类）
+ * @param userId 只检查该用户的自选/持仓（调度器与设置页按当前用户）；省略 = 全部用户（CLI --alerts）
  */
-export async function runAlertCheck(pool: Pool, aiFundPool: Pool, cfg: AppConfig, scope: 'intraday' | 'close'): Promise<AlertRunResult> {
+export async function runAlertCheck(
+  pool: Pool,
+  aiFundPool: Pool,
+  cfg: AppConfig,
+  scope: 'intraday' | 'close',
+  userId?: number
+): Promise<AlertRunResult> {
   const result: AlertRunResult = { evaluated: 0, triggered: 0, notified: 0, items: [] }
   const t: AlertThresholds = cfg.alerts
   // 盘中只评估估值类：净值/持仓在盘中仍是昨日数据，提前触发会误报且占掉当天去重名额
@@ -62,7 +74,10 @@ export async function runAlertCheck(pool: Pool, aiFundPool: Pool, cfg: AppConfig
     }
   }
 
-  const users = await pool.query<{ id: number }>('SELECT id FROM app_user ORDER BY id')
+  const users =
+    userId === undefined
+      ? await pool.query<{ id: number }>('SELECT id FROM app_user ORDER BY id')
+      : { rows: [{ id: userId }] }
   for (const u of users.rows) {
     // 每个用户的阈值目前共用全局配置；按用户隔离数据（自选/持仓）
     const [funds, positions] = await Promise.all([listFunds(pool, u.id), listPositions(pool, u.id)])
@@ -76,13 +91,17 @@ export async function runAlertCheck(pool: Pool, aiFundPool: Pool, cfg: AppConfig
     ])
     const diffByFund = new Map<string, { diff: number | null; date: string | null }>()
     for (const d of diffStats) {
-      if (!diffByFund.has(d.fundCode)) diffByFund.set(d.fundCode, { diff: d.latestDiff, date: d.latestTradeDate })
+      if (!diffByFund.has(d.fundCode))
+        diffByFund.set(d.fundCode, { diff: d.latestDiff, date: d.latestTradeDate })
     }
     const pnlByFund = new Map(positions.map((p) => [p.fundCode, p.pnlPct]))
 
     const inputs: AlertFundInput[] = active.map((f) => {
       const diff = diffByFund.get(f.code)
-      const keywords = [f.name.replace(/[联接A-C0-9]+$/g, '').slice(0, 6), ...(holdings.get(f.code) ?? []).map((h) => h.stockName ?? '')]
+      const keywords = [
+        f.name.replace(/[联接A-C0-9]+$/g, '').slice(0, 6),
+        ...(holdings.get(f.code) ?? []).map((h) => h.stockName ?? '')
+      ]
         .filter((s) => Boolean(s))
         .slice(0, 11)
       return {
@@ -96,7 +115,9 @@ export async function runAlertCheck(pool: Pool, aiFundPool: Pool, cfg: AppConfig
         estimateOffPct: diff?.diff ?? null,
         estimateOffDate: diff?.date ?? null,
         pnlPct: pnlByFund.get(f.code) ?? null,
-        badNewsTitles: negativeNews.filter((n) => matchesKeyword(n.text, keywords)).map((n) => n.title)
+        badNewsTitles: negativeNews
+          .filter((n) => matchesKeyword(n.text, keywords))
+          .map((n) => n.title)
       }
     })
 
@@ -106,13 +127,20 @@ export async function runAlertCheck(pool: Pool, aiFundPool: Pool, cfg: AppConfig
     result.notified += await insertAndNotify(pool, u.id, alerts, result)
   }
 
-  console.log(`[alerts] ${scope} 完成：评估 ${result.evaluated} 只，命中 ${result.triggered} 条，推送 ${result.notified} 条`)
+  console.log(
+    `[alerts] ${scope} 完成：评估 ${result.evaluated} 只，命中 ${result.triggered} 条，推送 ${result.notified} 条`
+  )
   if (result.notified > 0) logInfo(`[alerts] ${scope} 推送 ${result.notified} 条提醒`)
   return result
 }
 
 /** 入库（唯一约束冲突=今日已推过）→ 仅新插入的才发通知；返回新推送条数 */
-async function insertAndNotify(pool: Pool, userId: number, alerts: AlertItem[], result: AlertRunResult): Promise<number> {
+async function insertAndNotify(
+  pool: Pool,
+  userId: number,
+  alerts: AlertItem[],
+  result: AlertRunResult
+): Promise<number> {
   let notified = 0
   const day = todayStr()
   for (const a of alerts) {
@@ -136,6 +164,9 @@ async function insertAndNotify(pool: Pool, userId: number, alerts: AlertItem[], 
 
 /** 清理过期提醒记录（保留最近 days 天，避免表无限增长） */
 export async function cleanupAlertLog(pool: Pool, days = 90): Promise<number> {
-  const r = await pool.query(`DELETE FROM alert_log WHERE trade_date < CURRENT_DATE - make_interval(days => $1)`, [days])
+  const r = await pool.query(
+    `DELETE FROM alert_log WHERE trade_date < CURRENT_DATE - make_interval(days => $1)`,
+    [days]
+  )
   return r.rowCount ?? 0
 }

@@ -17,6 +17,7 @@ import { todayStr } from './quotes'
 import { isIntraday, isAfterClose, nowMinutes } from './scheduler/time'
 import { isTradingDay as isTradingDayCal, latestTradingDayStr } from './scheduler/tradingCalendar'
 import { logInfo, logWarn } from './logger'
+import { getCurrentUserId } from './user'
 import type { Pool } from 'pg'
 
 const TICK_MS = 30_000 // 每 30s 检查一次时段状态
@@ -54,34 +55,39 @@ let lastNavRunAt = 0
 let klineCheckedDate: string | null = null
 let lastKlineRunAt = 0
 
-/** 是否已确认目标交易日净值（所有用户自选基金并集都出净值才算，多用户 M9）。
+/** 是否已确认目标交易日净值（默认所有用户自选基金并集都出净值才算，多用户 M9；传 userId 只看该用户）。
  *  交易日目标=today；非交易日目标=最近交易日（周五净值周六凌晨公布是常态，周六盘后也要补） */
-async function navTodayConfirmed(pool: Pool, targetDate: string): Promise<boolean> {
-  // 一条 SQL 比较所有活跃基金的最新净值日期（原先逐基金查询 = N 次往返）
+async function navTodayConfirmed(
+  pool: Pool,
+  targetDate: string,
+  userId?: number
+): Promise<boolean> {
+  // 一条 SQL 比较活跃基金的最新净值日期（原先逐基金查询 = N 次往返）
   const r = await pool.query<{ missing: number }>(
     `SELECT count(*)::int AS missing
      FROM (
        SELECT DISTINCT uf.fund_code
        FROM user_fund uf JOIN fund_basic f ON f.fund_code = uf.fund_code
-       WHERE uf.is_active = 1
+       WHERE uf.is_active = 1${userId === undefined ? '' : ' AND uf.user_id = $2'}
      ) f
      LEFT JOIN LATERAL (
        SELECT max(trade_date) AS d FROM fund_nav_daily n WHERE n.fund_code = f.fund_code
      ) n ON true
      WHERE n.d IS NULL OR n.d < $1::date`,
-    [targetDate]
+    userId === undefined ? [targetDate] : [targetDate, userId]
   )
   return (r.rows[0]?.missing ?? 0) === 0
 }
 
-/** 净值增量：对全局活跃基金（所有用户自选并集，去重）串行 syncFund（净值增量 + 持仓缺失补拉；
- *  详情跳过——例行轮询不必每轮都拉基金详情，省请求量） */
-async function runNavDaily(pool: Pool): Promise<{ done: number; total: number }> {
+/** 净值增量：默认对全局活跃基金（所有用户自选并集，去重）串行 syncFund（净值增量 + 持仓缺失补拉；
+ *  传 userId 只跑该用户的自选；详情跳过——例行轮询不必每轮都拉基金详情，省请求量） */
+async function runNavDaily(pool: Pool, userId?: number): Promise<{ done: number; total: number }> {
   const funds = await pool.query<{ fund_code: string }>(
     `SELECT DISTINCT f.fund_code
      FROM user_fund uf JOIN fund_basic f ON f.fund_code = uf.fund_code
-     WHERE uf.is_active = 1
-     ORDER BY f.fund_code`
+     WHERE uf.is_active = 1${userId === undefined ? '' : ' AND uf.user_id = $1'}
+     ORDER BY f.fund_code`,
+    userId === undefined ? [] : [userId]
   )
   let done = 0
   for (const f of funds.rows) {
@@ -142,7 +148,7 @@ async function tickBody(): Promise<void> {
       const intervalMs = (cfg.fetcher.estimateIntervalSeconds || 300) * 1000
       if (Date.now() - state.lastEstimateAt >= intervalMs) {
         state.lastEstimateAt = Date.now()
-        const r = await sampleEstimatesCore(pool)
+        const r = await sampleEstimatesCore(pool, getCurrentUserId())
         state.lastLog = `估值采样 ${r.sampled} 条（${new Date().toLocaleTimeString('zh-CN', { hour12: false })}）`
         if (r.sampled > 0) {
           console.log(`[scheduler] ${state.lastLog}`)
@@ -152,7 +158,7 @@ async function tickBody(): Promise<void> {
         if (cfg.alerts.enabled) {
           const aiFundPool = getSharedAiFundPool(cfg)
           try {
-            const a = await runAlertCheck(pool, aiFundPool, cfg, 'intraday')
+            const a = await runAlertCheck(pool, aiFundPool, cfg, 'intraday', getCurrentUserId())
             if (a.notified > 0) state.lastLog += `，盘中提醒 ${a.notified} 条`
           } catch (e) {
             logWarn(`[scheduler] 盘中提醒检查失败: ${(e as Error).message}`)
@@ -189,7 +195,7 @@ async function tickBody(): Promise<void> {
         } else if (due) {
           lastKlineRunAt = Date.now()
           try {
-            const k = await reconcileKlinesCore(pool)
+            const k = await reconcileKlinesCore(pool, getCurrentUserId())
             if (k.need === 0) {
               state.klineTodayDone = true
               if (k.added > 0 || k.fixed > 0 || k.removedWeekend > 0) {
@@ -215,14 +221,14 @@ async function tickBody(): Promise<void> {
           lastNavRunAt = Date.now()
           const target = trading ? navDate : latestTradingDayStr()
           // 先查库判断是否已拿到：上个会话/重启前可能已经拉过，避免重复请求
-          const already = await navTodayConfirmed(pool, target)
+          const already = await navTodayConfirmed(pool, target, getCurrentUserId())
           if (already) {
             state.navTodayDone = true
             state.lastLog = `${target} 净值已是最新，跳过本轮轮询`
             console.log(`[scheduler] ${state.lastLog}`)
           } else {
-            const r = await runNavDaily(pool)
-            const confirmed = await navTodayConfirmed(pool, target)
+            const r = await runNavDaily(pool, getCurrentUserId())
+            const confirmed = await navTodayConfirmed(pool, target, getCurrentUserId())
             state.lastLog = `净值增量 ${r.done}/${r.total}${
               confirmed
                 ? `（${target} 净值已确认）`
@@ -243,7 +249,7 @@ async function tickBody(): Promise<void> {
             if (cfg.alerts.enabled) {
               const aiFundPool = getSharedAiFundPool(cfg)
               try {
-                const a = await runAlertCheck(pool, aiFundPool, cfg, 'close')
+                const a = await runAlertCheck(pool, aiFundPool, cfg, 'close', getCurrentUserId())
                 if (a.notified > 0) {
                   state.lastLog += `，提醒 ${a.notified} 条`
                   logInfo(`[scheduler] 收盘提醒推送 ${a.notified} 条`)
@@ -280,9 +286,10 @@ async function tickBody(): Promise<void> {
       ) {
         const today = todayStr()
         if (adviceCheckedDate !== today) {
-          const r = await pool.query('SELECT 1 FROM ds_advice WHERE trade_date = $1 LIMIT 1', [
-            today
-          ])
+          const r = await pool.query(
+            'SELECT 1 FROM ds_advice WHERE trade_date = $1 AND user_id = $2 LIMIT 1',
+            [today, getCurrentUserId()]
+          )
           state.adviceTodayDone = r.rows.length > 0
           adviceCheckedDate = today
           if (state.adviceTodayDone) {
@@ -293,7 +300,7 @@ async function tickBody(): Promise<void> {
         if (!state.adviceTodayDone) {
           const aiFundPool = getSharedAiFundPool(cfg)
           try {
-            const r = await runAnalyzeAllCore(pool, aiFundPool, true) // 逐基金跳过今日已分析
+            const r = await runAnalyzeAllCore(pool, aiFundPool, true, getCurrentUserId()) // 逐基金跳过今日已分析
             state.lastLog = `AI 分析 ${r.done}/${r.total}（通知 ${r.notified}）`
             console.log(`[scheduler] ${state.lastLog}`)
             state.adviceTodayDone = true
@@ -357,6 +364,19 @@ export function stopScheduler(): void {
     timer = null
   }
   state.running = false
+}
+
+/** 切换当前用户后复位"按用户维度"的当日标记：净值/日K/AI 分析都要为新用户重跑一次 */
+export function resetSchedulerScope(): void {
+  state.lastEstimateAt = 0
+  state.navTodayDone = false
+  state.adviceTodayDone = false
+  state.klineTodayDone = false
+  adviceCheckedDate = null
+  navCheckedDate = null
+  klineCheckedDate = null
+  lastNavRunAt = 0
+  lastKlineRunAt = 0
 }
 
 /** 当前调度状态（设置页可展示；渲染进程经 IPC 读取） */

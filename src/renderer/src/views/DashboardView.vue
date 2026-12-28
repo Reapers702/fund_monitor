@@ -22,7 +22,10 @@ import { strategyShort, loadStrategyMetas } from '../strategyMeta'
 const router = useRouter()
 const message = useMessage()
 
-const funds = ref<FundCard[]>([])
+/** 卡片数据 = 自选基金 + 该基金持仓（有持仓才有 pos；未录入持仓为 undefined） */
+type FundCardRow = FundCard & { pos?: PositionSummary }
+
+const funds = ref<FundCardRow[]>([])
 const loading = ref(true)
 const adding = ref(false)
 const newCode = ref('')
@@ -144,7 +147,15 @@ const overview = computed(() => {
 async function load(): Promise<void> {
   loading.value = true
   try {
-    funds.value = await window.api.fundsList()
+    // 持仓加载失败不影响自选卡片展示（只少了持仓行）
+    const [list, posList] = await Promise.all([
+      window.api.fundsList(),
+      window.api.positionList().catch(() => [] as PositionSummary[])
+    ])
+    const posMap: Record<string, PositionSummary> = Object.fromEntries(
+      posList.filter((p) => p.shares > 0).map((p) => [p.fundCode, p])
+    )
+    funds.value = list.map((f) => ({ ...f, pos: posMap[f.code] }))
   } catch (e) {
     message.error(`加载基金列表失败: ${(e as Error).message}`)
   } finally {
@@ -239,6 +250,23 @@ function fmtPct(v: number | null): string {
 function dirOf(v: number | null): 'up' | 'down' | 'flat' {
   if (v === null || Number.isNaN(v) || v === 0) return 'flat'
   return v > 0 ? 'up' : 'down'
+}
+
+/** 金额：千分位 + 两位小数；缺失显示 -- */
+function fmtMoney(v: number | null | undefined): string {
+  if (v === null || v === undefined || Number.isNaN(v)) return '--'
+  return v.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+}
+
+/** 份额：缺最新净值（持有金额算不出）时退回展示持仓份额 */
+function fmtShares(v: number): string {
+  return v.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+}
+
+/** 盈亏金额：正数带 +，负数自带 - */
+function fmtSignedMoney(v: number | null | undefined): string {
+  if (v === null || v === undefined || Number.isNaN(v)) return '--'
+  return `${v > 0 ? '+' : ''}${fmtMoney(v)}`
 }
 
 /** 数据拉取/采样时间短格式：当天 → HH:MM，跨天 → MM-DD HH:MM（避免旧数据只见时分而误判新鲜度） */
@@ -476,6 +504,25 @@ onBeforeUnmount(() => {
               </div>
               <div class="fact-note">{{ f.latestNavDate ? `${f.latestNavDate} 收盘` : '--' }}</div>
             </div>
+          </div>
+
+          <div v-if="f.pos" class="holding">
+            <span class="holding-item">
+              <span class="holding-label">持有</span>
+              <span v-if="f.pos.marketValue !== null" class="holding-amount"
+                >¥{{ fmtMoney(f.pos.marketValue) }}</span
+              >
+              <span v-else class="holding-amount">{{ fmtShares(f.pos.shares) }} 份</span>
+            </span>
+            <span class="holding-item" title="持仓浮动盈亏（按最新净值估算，不含已实现收益）">
+              <span class="holding-label">持仓盈亏</span>
+              <span class="holding-amount" :class="`v-${dirOf(f.pos.floatingPnl)}`">
+                {{ fmtSignedMoney(f.pos.floatingPnl) }}
+              </span>
+              <span class="holding-pct" :class="`v-${dirOf(f.pos.pnlPct)}`">
+                {{ fmtPct(f.pos.pnlPct) }}
+              </span>
+            </span>
           </div>
 
           <div class="card-foot">
@@ -837,11 +884,49 @@ onBeforeUnmount(() => {
   color: var(--text-color-3);
 }
 
-/* 底部：AI 建议 + 数据日期 */
+/* 持仓行：持有金额 / 持仓盈亏（仅已持仓的基金显示） */
+.holding {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(128, 128, 128, 0.06);
+}
+
+.holding-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+}
+
+.holding-label {
+  font-size: 12px;
+  color: var(--text-color-3);
+}
+
+.holding-amount {
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.holding-pct {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.9;
+}
+
+/* 底部：AI 建议 + 数据日期（窄卡片下允许换行，标签本身不折行，避免“建议加仓”被挤成两行） */
 .card-foot {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   margin-top: 12px;
   padding-top: 10px;
   border-top: 1px dashed var(--divider-color);
@@ -858,17 +943,20 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   color: #fff;
   background: var(--flat-color);
+  white-space: nowrap;
 }
 
 .advice-pair {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  white-space: nowrap;
 }
 
 .advice-strategy {
   font-size: 11px;
   color: var(--text-color-3);
+  white-space: nowrap;
 }
 
 .advice-add {
@@ -893,6 +981,7 @@ onBeforeUnmount(() => {
   font-size: 11px;
   color: var(--text-color-3);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 /* 涨跌色（红涨绿跌） */

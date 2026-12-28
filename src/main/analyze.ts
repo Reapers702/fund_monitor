@@ -124,25 +124,31 @@ async function analyzeOne(
   }
 }
 
-/** 核心：串行分析所有用户各自的自选基金（建议基于各用户持仓，多用户 M9）。不负责连接池生命周期。
+/** 核心：串行分析用户各自的自选基金（建议基于各用户持仓，多用户 M9）。不负责连接池生命周期。
  *  skipAnalyzedToday：跳过 trade_date=今日 已有建议记录的基金（scheduler 自动触发用，当日只跑一次；
- *  手动触发（GUI/CLI）传默认 false，保证"想再分析就再分析"）。 */
+ *  手动触发（GUI/CLI）传默认 false，保证"想再分析就再分析"）。
+ *  userId：只分析该用户的自选（GUI 手动触发与调度器按当前用户执行）；省略 = 全部用户（CLI 用）。 */
 export async function runAnalyzeAllCore(
   pool: Pool,
   aiFundPool: Pool,
-  skipAnalyzedToday = false
+  skipAnalyzedToday = false,
+  userId?: number
 ): Promise<AnalyzeAllResult> {
   const cfg = loadConfig()
   const rulesInLLM = cfg.analyzer.rulesInLLM
   const takeProfitPct = cfg.alerts.takeProfitPct
   const stopLossPct = cfg.alerts.stopLossPct
   const strategies = normalizeStrategies(cfg.analyzer.strategies)
-  const users = await pool.query<{ id: number }>('SELECT id FROM app_user ORDER BY id')
+  const users =
+    userId === undefined
+      ? await pool.query<{ id: number }>('SELECT id FROM app_user ORDER BY id')
+      : { rows: [{ id: userId }] }
   const funds = await pool.query<{ user_id: number; fund_code: string; fund_name: string }>(
     `SELECT uf.user_id, f.fund_code, f.fund_name
      FROM user_fund uf JOIN fund_basic f ON f.fund_code = uf.fund_code
-     WHERE uf.is_active = 1
-     ORDER BY uf.user_id, f.fund_code`
+     WHERE uf.is_active = 1${userId === undefined ? '' : ' AND uf.user_id = $1'}
+     ORDER BY uf.user_id, f.fund_code`,
+    userId === undefined ? [] : [userId]
   )
   const byUser = new Map<number, { fund_code: string; fund_name: string }[]>()
   for (const row of funds.rows) {
