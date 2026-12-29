@@ -46,6 +46,39 @@ describe('parsePortfolioPlan', () => {
     expect(p!.riskRules).toEqual([])
     expect(p!.scenario).toBeNull()
   })
+
+  it('解析每只基金的简短理由与详细分析（含清仓 weightPct=0）', () => {
+    const p = parsePortfolioPlan(
+      JSON.stringify({
+        cashPct: 60,
+        allocations: [
+          {
+            code: '012414',
+            weightPct: 40,
+            reason: '减仓一半：跌破20日线',
+            analysis: '近20日收益转负 -3.2%，收盘跌破20日线 1.5%，超额 -2.1%。'
+          },
+          {
+            code: '012857',
+            weightPct: 0,
+            reason: '清仓：趋势破坏',
+            analysis: '近20日 -8.0% 且位于20日线下方 4.2%，触发止损。'
+          }
+        ],
+        reason: '趋势走弱，降低仓位。'
+      }),
+      CODES
+    )
+    expect(p).not.toBeNull()
+    expect(p!.weights['012857']).toBe(0)
+    expect(p!.categories['012414']).toEqual({
+      category: null,
+      reason: '减仓一半：跌破20日线',
+      analysis: '近20日收益转负 -3.2%，收盘跌破20日线 1.5%，超额 -2.1%。'
+    })
+    expect(p!.categories['012857']!.reason).toBe('清仓：趋势破坏')
+    expect(p!.categories['012857']!.analysis).toContain('触发止损')
+  })
 })
 
 describe('parsePortfolioPlan（长期修复风格）', () => {
@@ -56,7 +89,13 @@ describe('parsePortfolioPlan（长期修复风格）', () => {
       JSON.stringify({
         cashPct: 40,
         allocations: [
-          { code: '012414', weightPct: 30, category: 'dip', reason: '回撤深、长期年化尚可' },
+          {
+            code: '012414',
+            weightPct: 30,
+            category: 'dip',
+            reason: '回撤深、长期年化尚可',
+            analysis: '年化 +6.2%，当前回撤 -18%，估值分位 22%。'
+          },
           { code: '012857', weightPct: 30, category: 'keep', reason: '长期稳健' }
         ],
         tranches: [
@@ -80,8 +119,13 @@ describe('parsePortfolioPlan（长期修复风格）', () => {
     expect(p).not.toBeNull()
     expect(p!.cashPct).toBe(40)
     expect(p!.weights).toEqual({ '012414': 30, '012857': 30 })
-    expect(p!.categories['012414']).toEqual({ category: 'dip', reason: '回撤深、长期年化尚可' })
+    expect(p!.categories['012414']).toEqual({
+      category: 'dip',
+      reason: '回撤深、长期年化尚可',
+      analysis: '年化 +6.2%，当前回撤 -18%，估值分位 22%。'
+    })
     expect(p!.categories['012857']!.category).toBe('keep')
+    expect(p!.categories['012857']!.analysis).toBeNull()
     expect(p!.tranches).toHaveLength(2)
     expect(p!.tranches[0].amount).toBe(5000)
     // 第二个月没给 amount：用分配明细合计兜底
@@ -108,7 +152,7 @@ describe('parsePortfolioPlan（长期修复风格）', () => {
     )
     expect(p).not.toBeNull()
     expect(p!.weights['999999']).toBeUndefined()
-    expect(p!.categories['012414']).toEqual({ category: null, reason: 'x' })
+    expect(p!.categories['012414']).toEqual({ category: null, reason: 'x', analysis: null })
     expect(p!.tranches).toEqual([])
   })
 

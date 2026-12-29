@@ -617,14 +617,33 @@ interface PortfolioPlanItem {
   currentValue: number
   currentPct: number
   deltaAmount: number
+  /** 计划买入（元，100 取整，已做可用资金校验） */
+  buyAmount: number
+  /** 计划卖出（元，100 取整，不超过持仓） */
+  sellAmount: number
   action: 'buy' | 'sell' | 'hold'
   feeWarning: string | null
   /** 长期修复风格的分类；趋势风格为 null */
   category: PlanCategory | null
+  /** 简短理由（操作方向与大致金额） */
   reason: string | null
+  /** 详细分析（引用具体指标/新闻/持仓数据说明依据） */
+  analysis: string | null
   cost: number | null
   pnlPct: number | null
   holdingDays: number | null
+  /** 最新净值 */
+  nav: number | null
+  /** 不加仓时回本所需涨幅 % */
+  reboundNeededPct: number | null
+  /** 回本测算所用反弹假设 % */
+  reboundAssumptionPct: number | null
+  /** 在该反弹假设下需追加多少钱可回本（元） */
+  addToBreakeven: number | null
+  /** 按计划买入后的持仓成本 */
+  avgCostAfter: number | null
+  /** 按计划买入后回本所需涨幅 % */
+  reboundNeededAfterPct: number | null
 }
 
 interface PortfolioPlan {
@@ -641,6 +660,8 @@ interface PortfolioPlan {
   cashPct: number
   cashAmount: number
   currentCash: number
+  /** 买入总额超过「可用资金 + 卖出回款」时，买入额已被按比例削减 */
+  cappedByFunding: boolean
   items: PortfolioPlanItem[]
   tranches: PlanTranche[]
   riskRules: string[]

@@ -294,8 +294,8 @@ async function generatePlan(): Promise<void> {
   }
 }
 function planActionText(a: PortfolioPlanItem['action']): string {
-  if (a === 'buy') return '买入/加仓'
-  if (a === 'sell') return '卖出/减仓'
+  if (a === 'buy') return '加仓'
+  if (a === 'sell') return '减仓'
   return '持有不动'
 }
 function planActionClass(a: PortfolioPlanItem['action']): string {
@@ -341,6 +341,22 @@ const planFundNames = computed(() => {
 })
 function planFundName(code: string): string {
   return planFundNames.value.get(code) ?? code
+}
+
+/** 本轮合计买入/卖出（元，已由主进程做 100 元取整与资金校验） */
+const planBuyTotal = computed(() =>
+  (portfolioPlan.value?.items ?? []).reduce((s, x) => s + (x.buyAmount ?? 0), 0)
+)
+const planSellTotal = computed(() =>
+  (portfolioPlan.value?.items ?? []).reduce((s, x) => s + (x.sellAmount ?? 0), 0)
+)
+function fmtPrice(v: number | null | undefined): string {
+  return v === null || v === undefined || Number.isNaN(v) ? '--' : v.toFixed(4)
+}
+/** 组合建议里的金额：精确到元（已按 100 取整），带千分位 */
+function fmtYuan(v: number | null | undefined): string {
+  if (v === null || v === undefined || Number.isNaN(v)) return '--'
+  return Math.round(v).toLocaleString('zh-CN')
 }
 
 const planStyleOptions = computed(() =>
@@ -701,6 +717,15 @@ onMounted(load)
             <p class="plan-view"><strong>市场判断：</strong>{{ portfolioPlan.marketView }}</p>
             <p class="plan-reason">{{ portfolioPlan.reason }}</p>
             <n-alert
+              v-if="portfolioPlan.cappedByFunding"
+              type="info"
+              :bordered="false"
+              class="portfolio-alert"
+            >
+              买入总额超出「可用资金 +
+              卖出回款」，已按上限等比削减；如需按原计划执行，请提高「本次可用资金」后重新生成。
+            </n-alert>
+            <n-alert
               v-if="planFeeWarnings.length > 0"
               type="warning"
               :bordered="false"
@@ -709,17 +734,20 @@ onMounted(load)
               有 {{ planFeeWarnings.length }} 只基金建议卖出但近 7 天有买入：立即卖出会收 1.5%
               赎回费，非止损/重大利空建议满 7 天后再卖。
             </n-alert>
+            <p class="plan-totals">
+              本轮操作：买入 <b class="up">{{ fmtYuan(planBuyTotal) }}</b> 元 · 卖出
+              <b class="down">{{ fmtYuan(planSellTotal) }}</b> 元 · 留存现金
+              {{ fmtYuan(portfolioPlan.cashAmount) }} 元
+            </p>
             <n-table size="small" :bordered="false">
               <thead>
                 <tr>
                   <th>基金</th>
                   <th>当前占比</th>
                   <th>目标占比</th>
-                  <th v-if="portfolioPlan.style === 'trend'">目标金额</th>
-                  <th>差额</th>
+                  <th>操作建议</th>
                   <th v-if="portfolioPlan.style === 'longhold'">盈亏</th>
                   <th v-if="portfolioPlan.style === 'longhold'">分类</th>
-                  <th>建议</th>
                 </tr>
               </thead>
               <tbody>
@@ -727,13 +755,40 @@ onMounted(load)
                   <td class="fund-cell">
                     <div class="fund-name">{{ it.name }}</div>
                     <div class="fund-code">{{ it.code }}</div>
+                    <div v-if="portfolioPlan.style === 'longhold'" class="plan-math">
+                      <span v-if="it.cost !== null">成本 {{ fmtPrice(it.cost) }}</span>
+                      <span v-if="it.nav !== null">净值 {{ fmtPrice(it.nav) }}</span>
+                      <span v-if="it.reboundNeededPct !== null">
+                        回本需涨 {{ fmtPctPlain(it.reboundNeededPct) }}
+                      </span>
+                      <span v-if="it.addToBreakeven !== null && it.addToBreakeven > 0">
+                        若反弹 {{ it.reboundAssumptionPct }}% 需加
+                        {{ fmtMoney(it.addToBreakeven) }} 元
+                      </span>
+                      <span v-if="it.avgCostAfter !== null">
+                        按计划加仓后成本 {{ fmtPrice(it.avgCostAfter) }}（回本需涨
+                        {{ fmtPctPlain(it.reboundNeededAfterPct) }}）
+                      </span>
+                    </div>
                     <div v-if="it.reason" class="plan-item-reason">{{ it.reason }}</div>
+                    <div v-if="it.analysis" class="plan-item-analysis">{{ it.analysis }}</div>
                   </td>
                   <td>{{ fmtPctPlain(it.currentPct) }}</td>
                   <td>{{ fmtPctPlain(it.targetPct) }}</td>
-                  <td v-if="portfolioPlan.style === 'trend'">{{ fmtMoney(it.targetAmount) }}</td>
-                  <td :class="pctClass(it.deltaAmount)">
-                    {{ it.deltaAmount >= 0 ? '+' : '' }}{{ fmtMoney(it.deltaAmount) }}
+                  <td>
+                    <span class="plan-money" :class="planActionClass(it.action)">
+                      <template v-if="it.buyAmount > 0"
+                        >加仓 {{ fmtYuan(it.buyAmount) }} 元</template
+                      >
+                      <template v-else-if="it.sellAmount > 0"
+                        >减仓 {{ fmtYuan(it.sellAmount) }} 元</template
+                      >
+                      <template v-else>{{ planActionText(it.action) }}</template>
+                    </span>
+                    <div v-if="it.action !== 'hold'" class="plan-weight-move">
+                      占比 {{ fmtPctPlain(it.currentPct) }} → {{ fmtPctPlain(it.targetPct) }}
+                    </div>
+                    <div v-if="it.feeWarning" class="plan-fee-warn">{{ it.feeWarning }}</div>
                   </td>
                   <td v-if="portfolioPlan.style === 'longhold'" :class="pctClass(it.pnlPct)">
                     {{ fmtPctPlain(it.pnlPct) }}
@@ -742,12 +797,6 @@ onMounted(load)
                     <n-tag size="small" :type="categoryTagType(it.category)" :bordered="false">
                       {{ categoryText(it.category) }}
                     </n-tag>
-                  </td>
-                  <td>
-                    <span class="plan-action" :class="planActionClass(it.action)">{{
-                      planActionText(it.action)
-                    }}</span>
-                    <div v-if="it.feeWarning" class="plan-fee-warn">{{ it.feeWarning }}</div>
                   </td>
                 </tr>
               </tbody>
@@ -767,10 +816,10 @@ onMounted(load)
                 <tbody>
                   <tr v-for="t in portfolioPlan.tranches" :key="t.month">
                     <td>{{ t.month }}</td>
-                    <td>{{ fmtMoney(t.amount) }} 元</td>
+                    <td>{{ fmtYuan(t.amount) }} 元</td>
                     <td class="plan-tranche-alloc">
                       <span v-for="a in t.allocations" :key="a.code">
-                        {{ planFundName(a.code) }} {{ fmtMoney(a.amount) }}
+                        {{ planFundName(a.code) }} {{ fmtYuan(a.amount) }}
                       </span>
                     </td>
                   </tr>
@@ -809,7 +858,7 @@ onMounted(load)
           <p v-else class="muted-line">
             让 AI 一次性看全部自选基金的趋势、估值、新闻与当前持仓，按所选风格给出组合层面的配置：
             「趋势轮动」给未来 2~4 周目标权重；「长期修复」按质地区分并给 6~12 个月的分批摊薄计划。
-            点击右上角「生成 AI 组合建议」。
+            每只基金会给出加仓/减仓金额、占比变化与具体分析。点击右上角「生成 AI 组合建议」。
           </p>
         </n-card>
       </n-tab-pane>
@@ -1459,11 +1508,50 @@ onMounted(load)
 }
 
 .plan-item-reason {
-  margin-top: 2px;
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-color-2);
+  max-width: 420px;
+}
+
+.plan-item-analysis {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text-color-3);
+  max-width: 520px;
+  white-space: pre-line;
+}
+
+.plan-weight-move {
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--text-color-3);
+  white-space: nowrap;
+}
+
+.plan-math {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  margin-top: 3px;
   font-size: 11px;
   line-height: 1.5;
   color: var(--text-color-3);
-  max-width: 320px;
+  max-width: 360px;
+}
+
+.plan-money {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.plan-totals {
+  margin: 4px 0 8px;
+  font-size: 13px;
+  color: var(--text-color-2);
 }
 
 .plan-section-title {
