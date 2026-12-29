@@ -254,19 +254,15 @@ async function runAlerts(): Promise<void> {
         </n-form>
       </n-card>
 
-      <n-card title="抓取与调度" class="card">
+      <n-card title="抓取设置（仅手动触发）" class="card">
+        <n-alert type="info" :bordered="false" class="tip">
+          后台自动抓取已关闭：估值采样、净值增量、日K校正、指数估值快照、自动提醒与定时 AI 分析都不再自动运行，
+          仅在点击页面按钮（「刷新行情/估值」「全部 AI 分析」「立即检查提醒」等）时执行抓取。
+        </n-alert>
         <n-form label-placement="left" label-width="160" size="small">
-          <n-form-item label="净值检查间隔（分钟）">
-            <n-input-number v-model:value="form.navCheckMinutes" :min="1" :max="120" />
-          </n-form-item>
           <n-form-item label="持仓刷新周期（天）">
             <n-input-number v-model:value="form.holdingsRefreshDays" :min="1" :max="90" />
-          </n-form-item>
-          <n-form-item label="盘中估值采样间隔（秒）">
-            <n-input-number v-model:value="form.estimateIntervalSeconds" :min="10" :max="600" />
-          </n-form-item>
-          <n-form-item label="AI 分析时间（分钟）">
-            <n-input v-model:value="form.analyzerMinutes" placeholder="如 35（每日 15:35）" />
+            <span class="setting-hint">手动刷新行情时，持仓超过该周期才重新抓取</span>
           </n-form-item>
           <n-form-item label="AI 策略（可多选）">
             <div class="strategy-pick">
@@ -303,7 +299,7 @@ async function runAlerts(): Promise<void> {
           <n-form-item label="开机自启">
             <n-space align="center" :size="10">
               <n-switch v-model:value="form.autoLaunch" :disabled="loading" @update:value="onAutoLaunchChange" />
-              <span class="opt-hint">开启后随系统启动并最小化到托盘，后台采集持续运行</span>
+              <span class="opt-hint">开启后随系统启动并最小化到托盘（不会自动抓取，仍需手动点击刷新）</span>
             </n-space>
           </n-form-item>
         </n-form>
@@ -341,7 +337,7 @@ async function runAlerts(): Promise<void> {
           <n-form-item label="手动检查">
             <n-space align="center" :size="10">
               <n-button size="small" :loading="checkingAlerts" @click="runAlerts">立即检查提醒</n-button>
-              <span class="opt-hint">盘中 + 盘后两轮都跑（与自动调度一致）：估值异动 / 净值异动 / 估值失真 / 止盈止损 / 重仓股负面新闻</span>
+              <span class="opt-hint">手动跑一轮盘中 + 盘后检查：估值异动 / 净值异动 / 估值失真 / 止盈止损 / 重仓股负面新闻</span>
             </n-space>
           </n-form-item>
         </n-form>

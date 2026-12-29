@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   NEmpty,
@@ -29,7 +29,6 @@ const funds = ref<FundCardRow[]>([])
 const loading = ref(true)
 const adding = ref(false)
 const newCode = ref('')
-const scheduler = ref<SchedulerStatus | null>(null)
 
 // 刷新/AI 分析的"进行中"状态来自主进程任务登记（tasks.ts），不是本组件的局部 ref——
 // 这样切到别的页面再回来，按钮依然是禁用+进度状态，而不是误以为没在跑而能重复点击
@@ -160,14 +159,6 @@ async function load(): Promise<void> {
     message.error(`加载基金列表失败: ${(e as Error).message}`)
   } finally {
     loading.value = false
-  }
-}
-
-async function loadScheduler(): Promise<void> {
-  try {
-    scheduler.value = await window.api.schedulerStatus()
-  } catch {
-    scheduler.value = null
   }
 }
 
@@ -321,17 +312,9 @@ function adviceText(action: string | null): string {
   return '暂无 AI 建议'
 }
 
-let schedulerTimer: number | null = null
-
 onMounted(() => {
   void loadStrategyMetas()
   void load()
-  void loadScheduler()
-  schedulerTimer = window.setInterval(() => void loadScheduler(), 15_000)
-})
-
-onBeforeUnmount(() => {
-  if (schedulerTimer) window.clearInterval(schedulerTimer)
 })
 </script>
 
@@ -403,13 +386,11 @@ onBeforeUnmount(() => {
         >
           {{ analyzeRunning ? btnText(analyzeTask, '全部 AI 分析') : '全部 AI 分析' }}
         </n-button>
-        <n-tooltip v-if="scheduler" placement="bottom">
+        <n-tooltip placement="bottom">
           <template #trigger>
-            <span class="sched-badge" :class="scheduler.running ? 'on' : 'off'">
-              {{ scheduler.running ? '调度运行中' : '调度未启动' }}
-            </span>
+            <span class="sched-badge off">仅手动刷新</span>
           </template>
-          {{ scheduler.lastLog || '后台任务：盘中估值采样 / 盘后净值增量 / 收盘后 AI 分析' }}
+          后台自动抓取已关闭，仅在点击「刷新行情/估值」「全部 AI 分析」等按钮时抓取数据
         </n-tooltip>
       </div>
     </div>

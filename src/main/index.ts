@@ -10,7 +10,6 @@ import { runNews } from './news'
 import { runAlerts } from './alerts'
 import { runAnalyzeAll, runAnalyzeOne } from './analyze'
 import { runBacktest } from './backtest'
-import { startScheduler, stopScheduler } from './scheduler'
 import { initLogger, logInfo, logWarn, logError } from './logger'
 import { destroyBrowserChannel } from './crawler/pageFetcher'
 import { initUser, ensureDefaultUser } from './user'
@@ -340,8 +339,8 @@ if (process.argv.includes('--check')) {
         void closeSharedPools()
       })
 
-      // 后台调度器：盘中估值采样 / 盘后净值增量 / 收盘后 AI 分析（托盘常驻时也持续运行）
-      startScheduler()
+      // 自动调度已关闭：估值采样 / 净值增量 / 日K校正 / 指数估值快照 / 提醒 / AI 分析
+      // 仅在用户手动点击页面按钮时执行，启动后不发起任何后台抓取
 
       app.on('activate', function () {
         // On macOS it's common to re-create a window in the app when the
@@ -355,7 +354,6 @@ if (process.argv.includes('--check')) {
     // explicitly with Cmd + Q.
     app.on('window-all-closed', () => {
       if (process.platform !== 'darwin') {
-        stopScheduler()
         app.quit()
       }
     })
