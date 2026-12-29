@@ -34,8 +34,13 @@ import { computeRuleScore } from './scorer/ruleScore'
 import { notifyAdviceBatch } from './notifier'
 import { runQuotesCore } from './quotes'
 import { runAnalyzeAllCore } from './analyze'
-import { generatePortfolioPlan, getLatestPortfolioPlan } from './portfolioPlan'
-import type { PortfolioPlan } from './portfolioPlan'
+import {
+  generatePortfolioPlan,
+  getLatestPortfolioPlan,
+  isPlanStyleId,
+  PLAN_STYLE_LIST
+} from './portfolioPlan'
+import type { PlanInput, PortfolioPlan } from './portfolioPlan'
 import { getSchedulerState, resetSchedulerScope } from './scheduler'
 import { taskProgressList, isTaskBusy } from './tasks'
 import type { TaskProgress } from './tasks'
@@ -448,13 +453,28 @@ export function registerIpcHandlers(): void {
     }
   })
 
-  ipcMain.handle('portfolio:generatePlan', async (): Promise<PortfolioPlan> => {
+  ipcMain.handle('portfolio:planStyles', () => PLAN_STYLE_LIST)
+
+  // 渲染进程传入的生成参数是系统边界：只做白名单与数值收敛，越界值在 resolvePlanAssumptions 内再回退默认
+  ipcMain.handle('portfolio:generatePlan', async (_e, raw?: PlanInput): Promise<PortfolioPlan> => {
     const cfg = loadConfig()
     const pool = getSharedPool(cfg)
     const aiFundPool = getSharedAiFundPool(cfg)
+    const input: PlanInput =
+      raw && typeof raw === 'object'
+        ? {
+            style: isPlanStyleId(raw.style) ? raw.style : undefined,
+            availableCash: raw.availableCash ?? null,
+            horizonMonths: raw.horizonMonths ?? null,
+            targetReturnPct: raw.targetReturnPct ?? null,
+            maxDrawdownPct: raw.maxDrawdownPct ?? null,
+            monthlyAddAmount: raw.monthlyAddAmount ?? null,
+            allowSwitch: raw.allowSwitch !== false
+          }
+        : {}
     try {
       await ensureSchemaOnce(pool)
-      return await generatePortfolioPlan(pool, aiFundPool, getCurrentUserId())
+      return await generatePortfolioPlan(pool, aiFundPool, getCurrentUserId(), input)
     } catch (e) {
       console.error('[ipc] portfolio:generatePlan 失败:', (e as Error).message)
       throw e

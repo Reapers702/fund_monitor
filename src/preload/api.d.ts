@@ -152,6 +152,8 @@ interface FundMetrics {
   winRate: number | null // 日度上涨占比 %
   ret20: number | null
   ret60: number | null
+  ret250: number | null // 近 250 日（约 1 年）涨跌 %
+  ret750: number | null // 近 750 日（约 3 年）涨跌 %
   ma20: number | null
   aboveMa20: boolean | null
 }
@@ -562,7 +564,51 @@ interface CrawlStats {
   calendar: { tencentBackoffUntil: number | null; cachedDays: number }
 }
 
-/** AI 组合全局配置建议（未来 2~4 周目标权重，含现金；由 portfolioPlan.ts 生成） */
+/** AI 组合全局配置建议的风格（main/portfolioPlan.ts 注册表下发） */
+interface PlanStyleInfo {
+  id: 'trend' | 'longhold'
+  name: string
+  shortName: string
+  description: string
+}
+
+/** 长期修复风格的处置分类 */
+type PlanCategory = 'keep' | 'dip' | 'switch' | 'trim'
+
+/** 生成参数（持仓页输入项；全部可选） */
+interface PlanInput {
+  style?: 'trend' | 'longhold'
+  availableCash?: number | null
+  horizonMonths?: number | null
+  targetReturnPct?: number | null
+  maxDrawdownPct?: number | null
+  monthlyAddAmount?: number | null
+  allowSwitch?: boolean
+}
+
+interface PlanAssumptions {
+  horizonMonths: number
+  targetReturnPct: number
+  maxDrawdownPct: number
+  allowSwitch: boolean
+  availableCash: number | null
+  monthlyAddAmount: number | null
+  currentPnlPct: number | null
+}
+
+interface PlanTrancheItem {
+  code: string
+  amount: number
+}
+
+/** 分批计划（month 为 YYYY-MM） */
+interface PlanTranche {
+  month: string
+  amount: number
+  allocations: PlanTrancheItem[]
+}
+
+/** AI 组合全局配置建议（含风格、目标权重与分批计划；由 portfolioPlan.ts 生成） */
 interface PortfolioPlanItem {
   code: string
   name: string
@@ -573,6 +619,12 @@ interface PortfolioPlanItem {
   deltaAmount: number
   action: 'buy' | 'sell' | 'hold'
   feeWarning: string | null
+  /** 长期修复风格的分类；趋势风格为 null */
+  category: PlanCategory | null
+  reason: string | null
+  cost: number | null
+  pnlPct: number | null
+  holdingDays: number | null
 }
 
 interface PortfolioPlan {
@@ -580,12 +632,19 @@ interface PortfolioPlan {
   tradeDate: string
   createdAt: string
   model: string
+  style: 'trend' | 'longhold'
+  styleName: string
+  horizonMonths: number | null
+  assumptions: PlanAssumptions | null
   totalCapital: number
   capitalBasis: 'budget' | 'marketValue'
   cashPct: number
   cashAmount: number
   currentCash: number
   items: PortfolioPlanItem[]
+  tranches: PlanTranche[]
+  riskRules: string[]
+  scenario: { base: string; bear: string } | null
   marketView: string
   reason: string
   summary: string
@@ -656,7 +715,8 @@ interface FundApi {
   positionSetTarget: (code: string, targetPct: number | null) => Promise<boolean>
   portfolioAnalysis: () => Promise<PortfolioAnalysis>
   portfolioGetPlan: () => Promise<PortfolioPlan | null>
-  portfolioGeneratePlan: () => Promise<PortfolioPlan>
+  portfolioPlanStyles: () => Promise<PlanStyleInfo[]>
+  portfolioGeneratePlan: (input?: PlanInput) => Promise<PortfolioPlan>
   newsRecent: (limit?: number) => Promise<NewsRow[]>
   configGet: () => Promise<AppConfig>
   strategiesList: () => Promise<StrategyMeta[]>
