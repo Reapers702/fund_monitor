@@ -644,6 +644,8 @@ interface PortfolioPlanItem {
   avgCostAfter: number | null
   /** 按计划买入后回本所需涨幅 % */
   reboundNeededAfterPct: number | null
+  /** 长期修复风格：历史回撤-修复规律摘要（固定展示，不依赖模型文案） */
+  drawdownHistory: string | null
 }
 
 interface PortfolioPlan {

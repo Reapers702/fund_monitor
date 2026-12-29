@@ -1,6 +1,12 @@
 // 全局组合建议解析（纯函数）：模型输出容错/归一化/非法代码过滤
 import { describe, it, expect } from 'vitest'
-import { parsePortfolioPlan } from '../src/main/portfolioPlan'
+import {
+  formatDrawdownBrief,
+  formatDrawdownDetail,
+  formatDrawdownPrompt,
+  parsePortfolioPlan
+} from '../src/main/portfolioPlan'
+import { analyzeDrawdownCycles } from '../src/main/analyzer/metrics'
 
 const CODES = ['012414', '012857', '001594']
 
@@ -111,6 +117,48 @@ describe('parsePortfolioPlan', () => {
     expect(p!.weights['012414']).toBeCloseTo(50, 1)
     expect(p!.weights['012857']).toBeCloseTo(33.33, 1)
     expect(p!.cashPct).toBeCloseTo(16.67, 1)
+  })
+})
+
+describe('formatDrawdownBrief / formatDrawdownPrompt（历史回撤-修复规律）', () => {
+  it('输出历次见底回撤区间、修复时长、当前位置与分段明细', () => {
+    // 先铺 55 个交易日上涨段，保证样本天数达到统计要求（≥60）
+    const prefix = Array.from({ length: 55 }, (_, i) => 0.5 + (i * 0.5) / 54)
+    const values = [...prefix, 1.0, 0.85, 1.0, 1.2, 0.9, 1.2, 1.4, 1.25]
+    const start = Date.UTC(2020, 0, 1)
+    const nav = values.map((v, i) => ({
+      date: new Date(start + i * 86400000).toISOString().slice(0, 10),
+      nav: +v.toFixed(4)
+    }))
+    const s = analyzeDrawdownCycles(nav, 10)
+    expect(s.sampleDays).toBeGreaterThanOrEqual(60)
+    const brief = formatDrawdownBrief(s)
+    expect(brief).toContain('已修复 2 段')
+    expect(brief).toContain('-15.0%~-25.0%')
+    expect(brief).toContain('当前回撤 -10.7%')
+    expect(brief).toContain('尚浅于历史已修复回撤的见底区间')
+    expect(brief).toContain('平均下跌')
+    expect(brief).toContain('平均修复')
+    expect(brief).toContain('当前自')
+    expect(brief).toContain('起跌，至今')
+    const prompt = formatDrawdownPrompt(s)
+    expect(prompt).toContain('最深 -15.0%')
+    expect(prompt).toContain('起跌→')
+    expect(prompt).toContain('见底（下跌')
+    expect(prompt).toContain('修复回前高（用时')
+    expect(prompt).not.toContain('尚未修复')
+    const detail = formatDrawdownDetail(s)
+    expect(detail).toContain('\n历史各段（最近 2 段）：\n1. ')
+    expect(detail).toContain('\n2. ')
+  })
+
+  it('样本不足时明确提示，不编造规律', () => {
+    const s = analyzeDrawdownCycles([
+      { date: '2020-01-01', nav: 1.0 },
+      { date: '2020-01-02', nav: 0.9 }
+    ])
+    expect(formatDrawdownBrief(s)).toContain('样本不足')
+    expect(formatDrawdownPrompt(s)).toContain('样本不足')
   })
 })
 

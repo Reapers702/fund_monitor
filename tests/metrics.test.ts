@@ -4,6 +4,7 @@ import {
   periodReturnPct,
   maxDrawdownPct,
   currentDrawdownPct,
+  analyzeDrawdownCycles,
   dailyReturns,
   annualizedVolPct,
   annualizedReturnPct,
@@ -121,6 +122,102 @@ describe('computeFundMetrics（汇总）', () => {
     expect(withBad.sampleDays).toBe(3)
     expect(withBad.periodReturn).toBeCloseTo(4, 6)
     expect(ok.periodReturn).toBeCloseTo(4, 6)
+  })
+})
+
+describe('analyzeDrawdownCycles（历史回撤-修复周期）', () => {
+  const series = (values: number[]): NavLike[] =>
+    values.map((nav, i) => ({
+      date: `2020-01-${String(i + 1).padStart(2, '0')}`,
+      nav
+    }))
+
+  it('切分多轮回撤：统计见底回撤区间、修复时长与当前所处位置', () => {
+    const s = analyzeDrawdownCycles(
+      series([
+        1.0, 0.95, 0.9, 0.85, 0.9, 0.95, 1.0, 1.2, 1.1, 1.0, 0.9, 1.05, 1.2, 1.4, 1.3, 1.2, 1.25
+      ])
+    )
+    // 两段已修复（-15%、-25%）+ 当前未修复段（约 -14.3%）
+    expect(s.recoveredEpisodes).toHaveLength(2)
+    expect(s.recoveredEpisodes[0]).toMatchObject({
+      peakDate: '2020-01-01',
+      troughDate: '2020-01-04',
+      depthPct: -15,
+      drawdownDays: 3,
+      recoveryDays: 3,
+      recovered: true,
+      ongoing: false
+    })
+    expect(s.recoveredEpisodes[1]).toMatchObject({
+      peakDate: '2020-01-08',
+      troughDate: '2020-01-11',
+      depthPct: -25,
+      drawdownDays: 3,
+      recoveryDays: 2,
+      recovered: true
+    })
+    expect(s.troughShallowPct).toBe(-15)
+    expect(s.troughDeepestPct).toBe(-25)
+    expect(s.medianTroughPct).toBe(-20)
+    expect(s.avgDrawdownDays).toBe(3)
+    expect(s.avgRecoveryDays).toBeCloseTo(2.5, 1)
+    expect(s.maxRecoveryDays).toBe(3)
+    expect(s.recoveredEpisodes[0].recoveryDate).toBe('2020-01-07')
+    // 本轮自 2020-01-14 高点 1.4 起跌，至最新 2020-01-17 共 3 个交易日
+    expect(s.currentEpisode!.peakDate).toBe('2020-01-14')
+    expect(s.currentDeclineDays).toBe(3)
+    expect(s.currentEpisode).not.toBeNull()
+    expect(s.currentEpisode!.ongoing).toBe(true)
+    expect(s.currentEpisode!.recoveryDays).toBeNull()
+    expect(s.currentEpisode!.depthPct).toBeCloseTo(-14.29, 1)
+    // 最新净值 1.25 相对本轮前高 1.4 = -10.71%（不是本轮最低点 -14.29%）
+    expect(s.latestDepthPct).toBeCloseTo(-10.71, 1)
+    // 当前回撤比历史最浅见底（-15%）还浅
+    expect(s.currentPosition).toBe('shallower')
+  })
+
+  it('当前回撤按最新净值计算，已从本轮低点反弹时应浅于本轮最深', () => {
+    // 历史已完成 -12% 与 -25%；本轮前高 1.2 → 最低 1.0（最深 -16.7%）→ 反弹到 1.08（当前 -10%）
+    const s = analyzeDrawdownCycles(series([1.0, 0.88, 1.0, 1.2, 0.9, 1.2, 1.2, 1.0, 1.08]), 10)
+    expect(s.currentEpisode!.depthPct).toBeCloseTo(-16.67, 1)
+    expect(s.latestDepthPct).toBeCloseTo(-10, 1)
+    // 当前 -10% 尚浅于历史最浅见底 -12%（若误用本轮最深 -16.7% 会判为 in_zone）
+    expect(s.currentPosition).toBe('shallower')
+    // 本轮自 2020-01-07 前高起跌，至最新 2020-01-09 共 2 个交易日
+    expect(s.currentDeclineDays).toBe(2)
+  })
+
+  it('当前回撤进入历史见底区间 / 超过历史最深时给出对应位置', () => {
+    // 历史两段已修复回撤：-12% 与 -25%，见底区间 [-12%, -25%]
+    const base = [1.0, 0.88, 1.0, 1.2, 0.9, 1.2]
+    const inZone = analyzeDrawdownCycles(series([...base, 1.4, 1.22]))
+    expect(inZone.troughShallowPct).toBe(-12)
+    expect(inZone.troughDeepestPct).toBe(-25)
+    expect(inZone.currentEpisode!.depthPct).toBeCloseTo(-12.86, 1)
+    expect(inZone.currentPosition).toBe('in_zone')
+    const deeper = analyzeDrawdownCycles(series([...base, 1.4, 1.0]))
+    expect(deeper.currentEpisode!.depthPct).toBeCloseTo(-28.57, 1)
+    expect(deeper.currentPosition).toBe('deeper')
+  })
+
+  it('低于阈值的已完成回撤被过滤，但当前回撤段始终保留', () => {
+    const s = analyzeDrawdownCycles(series([1.0, 0.95, 1.0, 1.05, 1.01]), 10)
+    expect(s.recoveredEpisodes).toHaveLength(0)
+    expect(s.episodes).toHaveLength(1)
+    expect(s.currentEpisode).not.toBeNull()
+    expect(s.currentEpisode!.depthPct).toBeCloseTo(-3.81, 2)
+    expect(s.currentPosition).toBe('no_history')
+  })
+
+  it('单边上行与样本不足：无当前回撤、位置为 none', () => {
+    const up = analyzeDrawdownCycles(rising(10))
+    expect(up.currentEpisode).toBeNull()
+    expect(up.currentPosition).toBe('none')
+    expect(up.episodes).toEqual([])
+    const one = analyzeDrawdownCycles([{ date: '2020-01-01', nav: 1.0 }])
+    expect(one.sampleDays).toBe(0)
+    expect(one.currentPosition).toBe('none')
   })
 })
 

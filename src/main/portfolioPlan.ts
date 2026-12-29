@@ -12,7 +12,12 @@ import { listFunds } from './storage/queries'
 import { navSeries, latestHoldings } from './storage/queries'
 import type { NavPoint } from './storage/queries'
 import { recentNewsForFunds } from './news/reader'
-import { computeFundMetrics, computeRelativeStrength } from './analyzer/metrics'
+import {
+  analyzeDrawdownCycles,
+  computeFundMetrics,
+  computeRelativeStrength
+} from './analyzer/metrics'
+import type { DrawdownCycleSummary, DrawdownEpisode, DrawdownPosition } from './analyzer/metrics'
 import { BENCHMARK_NAME, loadBenchmarkNav } from './crawler/benchmark'
 import { loadIndexValuation } from './analyzer/valuation'
 import { computeCapitalSummary, listPositions, listTrades } from './position/position'
@@ -122,6 +127,8 @@ export interface PortfolioPlanItem {
   avgCostAfter: number | null
   /** 按计划买入后回本所需涨幅 % */
   reboundNeededAfterPct: number | null
+  /** 长期修复风格：历史回撤-修复规律摘要（固定展示，不依赖模型文案） */
+  drawdownHistory: string | null
 }
 
 export interface PortfolioPlan {
@@ -321,20 +328,21 @@ const LONGHOLD_SYSTEM_PROMPT = `你是一位帮用户做长期组合修复的资
 决策框架：
 1. 先定质地，再定动作。逐个基金按证据分类：
    - keep（保留不动）：长期年化收益与回撤可接受、估值分位不贵、当前权重合适；短期弱但长期逻辑未坏。
-   - dip（分批摊薄）：长期年化/夏普处于池内中上、当前回撤已较深（如自高点回撤超过 15%）且估值分位不高，用按月小额定投摊低成本；禁止一次性满仓补。
+   - dip（分批摊薄）：长期年化/夏普处于池内中上、估值分位不高，且当前回撤已较深或已进入/接近该基金历史见底回撤区间（见「历史回撤-修复」数据），用按月小额定投摊低成本；禁止一次性满仓补。若当前回撤尚浅于历史见底区间、历史深回撤长期未修复、或当前回撤远超历史最深，不宜重仓摊薄。
    - switch（换仓）：长期明显跑输（近3年弱于池内同类或基准）、估值分位偏高、重仓股出现基本面恶化、或该基金长期风险收益比明显劣于池内替代品；卖出后换到池内长期更优的基金。若用户不允许换仓，则只能 reduce/keep，不得给 switch。
    - trim（减仓）：当前权重已超过合理上限（单只建议不超过 30%）、或需要腾出现金以控制组合回撤。
+   质地分类之外，必须对照每只基金「历史回撤-修复」数据做加减仓判断：历次 ≥10% 回撤的见底区间、中位见底回撤、平均下跌时长、平均/最长修复时长，以及当前回撤相对该区间的位置（尚浅/已进入/已超过）、当前从哪天开始下跌、已持续多久。历史上深回撤都能在用户期限内修复且当前已进入或超过历史见底区间 → 可支持 dip；当前回撤尚浅于历史见底区间、或当前已下跌/历史修复时长明显超过用户期限 → 宁可 keep 或更小仓分批，不重仓摊薄；样本不足时不要臆断规律。
 2. 分批节奏：按 tranches 给出每月的投入计划，月份从 1 开始连续编号。首月投入不超过本次可用资金的 40%；全程至少保留 10% 现金（除非用户目标期限很短或可用资金很小）。每月投入不得超过「每月可追加 + 可用资金均摊」的 1.5 倍。
 3. 回撤纪律：组合层面必须与用户可承受最大回撤对齐——若继续摊薄会让组合回撤超过该上限，应提高现金比例或减少摊薄额；在理由中说明取舍。
 4. 认错条件：riskRules 必须给出 3~5 条可执行的退出/停止条件，例如：单只基金连续 2 个季度跑输基准、跌破 120 日均线且 20 日内未修复、重仓股出现业绩暴雷/大额减持/监管处罚、组合回撤触及可承受上限 → 停止摊薄并减仓。
 5. 情景：scenario 给出 base（基准情景，按期修复的大致路径）与 bear（悲观情景，继续下跌时如何应对），各不超过 60 字；不得承诺回本。
 6. 赎回费约束：近7天有买入的基金不要建议立即卖出（1.5% 赎回费），除非触发认错条件；可在理由中说明延后。
-7. 数据缺失：长期数据不足（如近3年为空）时降低该基金摊薄比例，归为 keep 或更小的 dip，并在理由中说明“长期数据不足”。
+7. 数据缺失：长期数据不足（如近3年为空或历史回撤样本不足）时降低该基金摊薄比例，归为 keep 或更小的 dip，并在理由中说明“长期数据不足”。
 8. 新闻只作风险否决，不作为加仓理由；估值低不等于值得摊平，必须与长期质地同时成立。
 9. 只依据提供的数据判断，不编造未提供的信息。
 10. 每只基金都必须给出可核对的具体依据，禁止空话套话：
    - reason（不超过60字）：写清操作方向（加仓/减仓/持有/换仓）、大致金额或目标占比；
-   - analysis（80~200字）：引用该基金的具体数据说明为何这样分类与调整（如长期年化/夏普/最大回撤/当前回撤/估值分位/近1年与近3年收益/超额/持仓成本/回本需涨/近期新闻等），并说明风险或认错条件；
+   - analysis（80~200字）：引用该基金的具体数据说明为何这样分类与调整（如长期年化/夏普/最大回撤/当前回撤/历史回撤-修复规律（历次见底区间、下跌与修复时长，当前起跌日期与已下跌时长）/估值分位/近1年与近3年收益/超额/持仓成本/回本需涨/近期新闻等），并说明风险或认错条件；
    - 金额换算：系统会把目标权重按组合总资金换算成 100 元取整的买入/卖出金额并校验资金，你可以在 analysis 中写「按总资金约 X 万计，约加仓/减仓 Y 元」。
 输出且仅输出一个 JSON 对象（不要 markdown 代码块、不要额外文字）：
 {"cashPct": 数字, "allocations":[{"code":"6位基金代码","weightPct":数字,"category":"keep|dip|switch|trim","reason":"不超过60字","analysis":"80~200字"}], "tranches":[{"month":1,"amount":数字,"allocations":[{"code":"6位基金代码","amount":数字}]}], "riskRules":["...","..."], "scenario":{"base":"...","bear":"..."}, "marketView":"不超过60字", "reason":"不超过300字"}
@@ -393,6 +401,8 @@ interface FundPlanData {
   addToBreakeven: number | null
   /** 每追加 1000 元能摊薄多少成本 */
   costDipPer1000: number | null
+  /** 长期修复风格：历史回撤-修复周期摘要；趋势风格为 null */
+  drawdownCycles: DrawdownCycleSummary | null
 }
 
 function pct(v: number | null | undefined, digits = 1): string {
@@ -403,6 +413,77 @@ function pct(v: number | null | undefined, digits = 1): string {
 function yuan(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '--'
   return Math.round(v).toLocaleString('zh-CN')
+}
+
+const DRAWDOWN_HISTORY_MIN_DEPTH_PCT = 10
+
+const DD_POSITION_LABEL: Record<DrawdownPosition, string> = {
+  none: '当前接近历史高点',
+  no_history: '历史缺少 ≥10% 的已修复回撤可参照',
+  shallower: '尚浅于历史已修复回撤的见底区间',
+  in_zone: '位于历史已修复回撤的见底区间',
+  deeper: '已超过历史已修复回撤的最深值'
+}
+
+function durationMonths(days: number | null): string {
+  if (days === null) return '--'
+  if (days < 21) return '不足1个月'
+  return `约${Math.round(days / 21)}个月`
+}
+
+/** 单段历史回撤的起跌→见底→修复明细（含下跌/修复时长） */
+function drawdownSegmentText(e: DrawdownEpisode): string {
+  const fall = `${e.peakDate} 起跌→${e.troughDate} 见底（下跌 ${durationMonths(e.drawdownDays)}，最深 ${pct(e.depthPct)}）`
+  if (e.recovered && e.recoveryDays !== null) {
+    return `${fall}→${e.recoveryDate ?? '--'} 修复回前高（用时 ${durationMonths(e.recoveryDays)}）`
+  }
+  return `${fall}→尚未修复`
+}
+
+/** 历史回撤-修复规律摘要（页面固定展示与提示词共用，不含「历史回撤：」前缀） */
+export function formatDrawdownBrief(s: DrawdownCycleSummary): string {
+  if (s.sampleDays < 60) return '历史样本不足，暂无法统计回撤-修复规律'
+  const parts: string[] = []
+  const n = s.recoveredEpisodes.length
+  if (n === 0) {
+    parts.push(`历史无 ≥${DRAWDOWN_HISTORY_MIN_DEPTH_PCT}% 的已修复回撤`)
+  } else {
+    parts.push(
+      `历史 ≥${DRAWDOWN_HISTORY_MIN_DEPTH_PCT}% 回撤已修复 ${n} 段，见底区间 ${pct(s.troughShallowPct)}~${pct(s.troughDeepestPct)}（中位 ${pct(s.medianTroughPct)}），平均下跌 ${durationMonths(s.avgDrawdownDays)}、平均修复 ${durationMonths(s.avgRecoveryDays)}`
+    )
+  }
+  if (s.currentEpisode) {
+    // 区分「当前回撤」（最新净值相对前高）与「本轮最深」（本轮最低点时的回撤）
+    const troughNote =
+      Math.abs(s.currentEpisode.depthPct - s.latestDepthPct) >= 0.5
+        ? `，本轮最深 ${pct(s.currentEpisode.depthPct)}`
+        : ''
+    parts.push(
+      `当前自 ${s.currentEpisode.peakDate} 起跌，至今 ${durationMonths(s.currentDeclineDays)}；当前回撤 ${pct(s.latestDepthPct)}${troughNote}（${DD_POSITION_LABEL[s.currentPosition]}）`
+    )
+  } else {
+    parts.push(DD_POSITION_LABEL.none)
+  }
+  return parts.join('；')
+}
+
+/** 给模型看的历史回撤-修复规律（含最近几段起跌→见底→修复的时长明细） */
+export function formatDrawdownPrompt(s: DrawdownCycleSummary): string {
+  const base = formatDrawdownBrief(s)
+  if (s.sampleDays < 60) return base
+  const recent = s.recoveredEpisodes.slice(-3)
+  if (recent.length === 0) return base
+  return `${base}；历史各段（最近 ${recent.length} 段）：${recent.map(drawdownSegmentText).join('；')}`
+}
+
+/** 页面固定展示用：摘要 + 最近几段逐段下跌/修复时长（多行） */
+export function formatDrawdownDetail(s: DrawdownCycleSummary): string {
+  const base = formatDrawdownBrief(s)
+  if (s.sampleDays < 60) return base
+  const recent = s.recoveredEpisodes.slice(-3)
+  if (recent.length === 0) return base
+  const lines = recent.map((e, i) => `${i + 1}. ${drawdownSegmentText(e)}`)
+  return `${base}\n历史各段（最近 ${recent.length} 段）：\n${lines.join('\n')}`
 }
 
 function navRet(nav: NavPoint[], n: number): number | null {
@@ -509,6 +590,9 @@ function buildLongHoldUserPrompt(
         `  长期：近1年 ${pct(f.ret250)}｜近3年 ${pct(f.ret750)}｜年化 ${pct(f.annRet)}（样本 ${f.sampleDays} 个交易日）｜最大回撤 ${pct(f.maxDD)}｜当前回撤 ${pct(f.currentDD)}｜夏普 ${f.sharpe === null ? '--' : f.sharpe.toFixed(2)}｜年化波动 ${f.vol === null ? '--' : f.vol.toFixed(1) + '%'}\n` +
         `  短期：近5日 ${pct(f.ret5)}｜近20日 ${pct(f.ret20)}｜近60日 ${pct(f.ret60)}｜20日线偏离 ${pct(f.ma20Dev)}｜120日线偏离 ${pct(f.ma120Dev)}｜超额20/60日 ${pct(f.excess20)}/${pct(f.excess60)}｜${valuationText(f)}`
     )
+    if (f.drawdownCycles) {
+      lines.push(`  历史回撤-修复：${formatDrawdownPrompt(f.drawdownCycles)}`)
+    }
     if (f.costTotal !== null && f.nav !== null && f.shares !== null) {
       const dip =
         f.costDipPer1000 === null ? '' : `｜每加 1,000 元约摊薄成本 ${f.costDipPer1000.toFixed(4)}`
@@ -526,7 +610,7 @@ function buildLongHoldUserPrompt(
   }
   lines.push('')
   lines.push(
-    '请给出「按质地区分 + 按月分批」的长期修复方案：每只持仓基金必须出现在 allocations 中并给出 category（keep/dip/switch/trim）、weightPct、reason（≤60字，写清操作方向与大致金额）与 analysis（80~200字，必须引用该基金的具体数据：长期年化/夏普/最大回撤/当前回撤/估值分位/近1年与近3年收益/超额/持仓成本/回本需涨/近期新闻等，说明为何这样分类与调整）；tranches 给出每月投入金额与分配明细（月份从 1 开始连续，不超过用户期限，首月不超过可用资金 40%，全程至少保留 10% 现金）；riskRules 给 3~5 条可执行的认错/退出条件；scenario 给基准与悲观两种情景（不承诺回本）。'
+    '请给出「按质地区分 + 按月分批」的长期修复方案：每只持仓基金必须出现在 allocations 中并给出 category（keep/dip/switch/trim）、weightPct、reason（≤60字，写清操作方向与大致金额）与 analysis（80~200字，必须引用该基金的具体数据：长期年化/夏普/最大回撤/当前回撤/历史回撤-修复规律（历次见底回撤区间、下跌与修复时长、当前回撤所处位置，当前起跌日期与已下跌时长）/估值分位/近1年与近3年收益/超额/持仓成本/回本需涨/近期新闻等，说明为何这样分类与调整）；tranches 给出每月投入金额与分配明细（月份从 1 开始连续，不超过用户期限，首月不超过可用资金 40%，全程至少保留 10% 现金）；riskRules 给 3~5 条可执行的认错/退出条件；scenario 给基准与悲观两种情景（不承诺回本）。'
   )
   lines.push(
     '金额约束（重要）：你只需给出目标权重与每月节奏，系统会把权重换算成 100 元取整的买入/卖出金额，并校验「买入总额 ≤ 本次可用资金 + 卖出回款」，超额部分会被按比例削减——请主动给出总额可行的方案。reason 与 analysis 必须写清具体金额与效果，例如「减仓 3,000 元把权重降到 15%」「加仓 4,300 元把成本从 1.2030 摊到 1.1420」，并说明数据依据，禁止空话套话。tranches 的 amount 会被系统按目标差额等比校准，请重点给出月份节奏与相对分配。'
@@ -699,6 +783,8 @@ export async function generatePortfolioPlan(
         loadIndexValuation(pool, f.name)
       ])
       const m = computeFundMetrics(nav)
+      const drawdownCycles =
+        style.id === 'longhold' ? analyzeDrawdownCycles(nav, DRAWDOWN_HISTORY_MIN_DEPTH_PCT) : null
       const rs = benchNav ? computeRelativeStrength(nav, benchNav, [20, 60], BENCHMARK_NAME) : null
       const excess = (w: number) => rs?.windows.find((x) => x.window === w)?.excess ?? null
       const stockNames = holdings.rows
@@ -780,7 +866,8 @@ export async function generatePortfolioPlan(
         reboundNeededPct: needRebound,
         reboundAssumptionPct,
         addToBreakeven: breakevenAdd,
-        costDipPer1000: dipPer1000
+        costDipPer1000: dipPer1000,
+        drawdownCycles
       }
     })
   )
@@ -821,7 +908,8 @@ export async function generatePortfolioPlan(
       }
       if (hints.length === 0) hints.push('只输出一个严格合法的 JSON 对象')
     }
-    const retryHint = hints.length > 0 ? `\n注意：${hints.join('；')}。只输出一个严格合法的 JSON 对象。` : ''
+    const retryHint =
+      hints.length > 0 ? `\n注意：${hints.join('；')}。只输出一个严格合法的 JSON 对象。` : ''
     const raw = await chatComplete(
       [
         { role: 'system', content: style.systemPrompt },
@@ -921,7 +1009,8 @@ export async function generatePortfolioPlan(
         addToBreakeven: f.addToBreakeven,
         avgCostAfter: avgAfter,
         reboundNeededAfterPct:
-          avgAfter !== null && f.nav !== null ? reboundNeededAfterPct(avgAfter, f.nav) : null
+          avgAfter !== null && f.nav !== null ? reboundNeededAfterPct(avgAfter, f.nav) : null,
+        drawdownHistory: f.drawdownCycles ? formatDrawdownDetail(f.drawdownCycles) : null
       }
     })
     // 只展示需要关注的行（有目标配置或有当前持仓）；纯 0/0 的基金不占屏
@@ -1034,9 +1123,12 @@ function fallbackAnalysis(it: PortfolioPlanItem, f: FundPlanData | undefined): s
       `长期：年化 ${pct(f.annRet)}、夏普 ${f.sharpe === null ? '--' : f.sharpe.toFixed(2)}、最大回撤 ${pct(f.maxDD)}`
     )
   }
+  if (f.drawdownCycles) parts.push(`历史回撤-修复：${formatDrawdownBrief(f.drawdownCycles)}`)
   if (f.pePctl !== null || f.pbPctl !== null) parts.push(valuationText(f))
   if (f.news.length > 0) parts.push(`新闻：${f.news[0].title.slice(0, 40)}`)
-  parts.push(`操作：${planActionLabel(it)}，占比 ${it.currentPct.toFixed(1)}% → ${it.targetPct.toFixed(1)}%`)
+  parts.push(
+    `操作：${planActionLabel(it)}，占比 ${it.currentPct.toFixed(1)}% → ${it.targetPct.toFixed(1)}%`
+  )
   return `${parts.join('；')}。`
 }
 
@@ -1093,7 +1185,8 @@ export async function getLatestPortfolioPlan(
           reboundAssumptionPct: it.reboundAssumptionPct ?? null,
           addToBreakeven: it.addToBreakeven ?? null,
           avgCostAfter: it.avgCostAfter ?? null,
-          reboundNeededAfterPct: it.reboundNeededAfterPct ?? null
+          reboundNeededAfterPct: it.reboundNeededAfterPct ?? null,
+          drawdownHistory: it.drawdownHistory ?? null
         }))
       : [],
     cappedByFunding: p.cappedByFunding ?? false

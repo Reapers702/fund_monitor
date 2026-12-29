@@ -770,6 +770,9 @@ onMounted(load)
                         {{ fmtPctPlain(it.reboundNeededAfterPct) }}）
                       </span>
                     </div>
+                    <div v-if="it.drawdownHistory" class="plan-dd-history">
+                      历史回撤：{{ it.drawdownHistory }}
+                    </div>
                     <div v-if="it.reason || it.analysis" class="plan-item-logic">
                       <span class="plan-logic-tag">加减仓逻辑</span>
                       <div class="plan-logic-body">
@@ -1567,6 +1570,15 @@ onMounted(load)
   line-height: 1.5;
   color: var(--text-color-3);
   max-width: 360px;
+}
+
+.plan-dd-history {
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--text-color-3);
+  max-width: 560px;
+  white-space: pre-line;
 }
 
 .plan-money {

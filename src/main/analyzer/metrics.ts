@@ -72,6 +72,201 @@ export function currentDrawdownPct(navs: number[]): number | null {
   return round(((last - peak) / peak) * 100)
 }
 
+// ---------- 历史回撤-修复周期（长期修复风格用） ----------
+
+/** 一轮独立回撤：前高 → 见底 → 修复回前高（或仍在回撤中） */
+export interface DrawdownEpisode {
+  peakDate: string
+  peakNav: number
+  troughDate: string
+  troughNav: number
+  /** 见底回撤 %（负值） */
+  depthPct: number
+  /** 前高→见底所用交易日数 */
+  drawdownDays: number
+  /** 修复回前高的日期；未修复为 null */
+  recoveryDate: string | null
+  /** 见底→修复回前高所用交易日数；未修复为 null */
+  recoveryDays: number | null
+  recovered: boolean
+  /** 截至最新仍未修复（即当前正在经历的回撤段） */
+  ongoing: boolean
+}
+
+export type DrawdownPosition = 'none' | 'no_history' | 'shallower' | 'in_zone' | 'deeper'
+
+export interface DrawdownCycleSummary {
+  sampleDays: number
+  /** 满足最小深度阈值的回撤段（含仍在回撤中的当前段），按时间升序 */
+  episodes: DrawdownEpisode[]
+  /** 其中已修复的回撤段（历史见底/修复规律的样本） */
+  recoveredEpisodes: DrawdownEpisode[]
+  /** 当前仍在回撤中的段（无论是否达到阈值，始终保留） */
+  currentEpisode: DrawdownEpisode | null
+  /** 当前回撤 %（最新净值相对本轮前高，负值；未在回撤中为 0） */
+  latestDepthPct: number
+  /** 当前这一轮已下跌的交易日数（本轮前高→最新净值；未在回撤中为 0） */
+  currentDeclineDays: number
+  /** 已修复段的见底回撤区间（最浅 / 最深，负值） */
+  troughShallowPct: number | null
+  troughDeepestPct: number | null
+  medianTroughPct: number | null
+  /** 已修复段平均下跌时长（前高→见底，交易日） */
+  avgDrawdownDays: number | null
+  /** 已修复段平均/最长修复时长（见底→修复回前高，交易日） */
+  avgRecoveryDays: number | null
+  maxRecoveryDays: number | null
+  /** 当前回撤相对历史见底区间的位置 */
+  currentPosition: DrawdownPosition
+}
+
+/**
+ * 切分历史回撤-修复周期：逐段给出高低点、见底回撤深度、下跌/修复用时，并汇总
+ * 「历次跌到多深开始见底修复」的规律。只把深度 ≥ minDepthPct 的回撤段计入历史样本，
+ * 但当前仍在回撤中的段始终保留，用于判断当前位置。
+ */
+export function analyzeDrawdownCycles(nav: NavLike[], minDepthPct = 10): DrawdownCycleSummary {
+  const points = [...nav]
+    .filter((p) => Number.isFinite(p.nav) && p.nav > 0)
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
+  const sampleDays = Math.max(0, points.length - 1)
+  const empty: DrawdownCycleSummary = {
+    sampleDays,
+    episodes: [],
+    recoveredEpisodes: [],
+    currentEpisode: null,
+    latestDepthPct: 0,
+    currentDeclineDays: 0,
+    troughShallowPct: null,
+    troughDeepestPct: null,
+    medianTroughPct: null,
+    avgDrawdownDays: null,
+    avgRecoveryDays: null,
+    maxRecoveryDays: null,
+    currentPosition: 'none'
+  }
+  if (points.length < 2) return empty
+
+  // 状态机：未回撤时跟随新高；跌破前高后记录最低点；回到前高即完成一段修复
+  const raw: {
+    peakIdx: number
+    troughIdx: number
+    recoveryIdx: number | null
+  }[] = []
+  let peakIdx = 0
+  let troughIdx = 0
+  for (let i = 1; i < points.length; i++) {
+    const v = points[i].nav
+    if (v >= points[peakIdx].nav) {
+      if (troughIdx > peakIdx && points[troughIdx].nav < points[peakIdx].nav) {
+        raw.push({ peakIdx, troughIdx, recoveryIdx: i })
+      }
+      peakIdx = i
+      troughIdx = i
+    } else if (v < points[troughIdx].nav) {
+      troughIdx = i
+    }
+  }
+  if (troughIdx > peakIdx && points[troughIdx].nav < points[peakIdx].nav) {
+    raw.push({ peakIdx, troughIdx, recoveryIdx: null })
+  }
+
+  const toEpisode = (r: (typeof raw)[number]): DrawdownEpisode => {
+    const peak = points[r.peakIdx]
+    const trough = points[r.troughIdx]
+    return {
+      peakDate: peak.date,
+      peakNav: peak.nav,
+      troughDate: trough.date,
+      troughNav: trough.nav,
+      depthPct: round(((trough.nav - peak.nav) / peak.nav) * 100),
+      drawdownDays: r.troughIdx - r.peakIdx,
+      recoveryDate: r.recoveryIdx === null ? null : points[r.recoveryIdx].date,
+      recoveryDays: r.recoveryIdx === null ? null : r.recoveryIdx - r.troughIdx,
+      recovered: r.recoveryIdx !== null,
+      ongoing: r.recoveryIdx === null
+    }
+  }
+
+  const all = raw.map(toEpisode)
+  const significant = all.filter((e) => Math.abs(e.depthPct) >= minDepthPct)
+  const currentEpisode = all.find((e) => e.ongoing) ?? null
+  const episodes = significant.some((e) => e.ongoing)
+    ? significant
+    : currentEpisode
+      ? [...significant, currentEpisode]
+      : significant
+  episodes.sort((a, b) => (a.peakDate < b.peakDate ? -1 : a.peakDate > b.peakDate ? 1 : 0))
+  const recoveredEpisodes = episodes.filter((e) => e.recovered)
+
+  const depths = recoveredEpisodes.map((e) => e.depthPct)
+  const sortedDepths = [...depths].sort((a, b) => a - b)
+  const troughShallowPct = depths.length > 0 ? Math.max(...depths) : null
+  const troughDeepestPct = depths.length > 0 ? Math.min(...depths) : null
+  const medianTroughPct =
+    sortedDepths.length > 0
+      ? round(
+          sortedDepths.length % 2 === 1
+            ? sortedDepths[(sortedDepths.length - 1) / 2]
+            : (sortedDepths[sortedDepths.length / 2 - 1] + sortedDepths[sortedDepths.length / 2]) /
+                2
+        )
+      : null
+  const avgDrawdownDays =
+    recoveredEpisodes.length > 0
+      ? round(
+          recoveredEpisodes.reduce((s, e) => s + e.drawdownDays, 0) / recoveredEpisodes.length,
+          1
+        )
+      : null
+  const recoveryDays = recoveredEpisodes
+    .map((e) => e.recoveryDays)
+    .filter((d): d is number => d !== null)
+  const avgRecoveryDays =
+    recoveryDays.length > 0
+      ? round(recoveryDays.reduce((a, b) => a + b, 0) / recoveryDays.length, 1)
+      : null
+  const maxRecoveryDays = recoveryDays.length > 0 ? Math.max(...recoveryDays) : null
+
+  // 「当前回撤」按最新净值相对本轮前高计算（不是本轮最低点时的最大回撤）
+  const latest = points[points.length - 1]
+  const latestDepthPct = currentEpisode
+    ? round(((latest.nav - currentEpisode.peakNav) / currentEpisode.peakNav) * 100)
+    : 0
+  // 当前这一轮已经跌了多久：从本轮前高到最新净值（交易日）
+  const currentRaw = raw.find((r) => r.recoveryIdx === null) ?? null
+  const currentDeclineDays = currentRaw ? points.length - 1 - currentRaw.peakIdx : 0
+
+  let currentPosition: DrawdownPosition = 'none'
+  if (currentEpisode) {
+    if (troughShallowPct === null || troughDeepestPct === null) {
+      currentPosition = 'no_history'
+    } else if (latestDepthPct > troughShallowPct) {
+      currentPosition = 'shallower'
+    } else if (latestDepthPct < troughDeepestPct) {
+      currentPosition = 'deeper'
+    } else {
+      currentPosition = 'in_zone'
+    }
+  }
+
+  return {
+    sampleDays,
+    episodes,
+    recoveredEpisodes,
+    currentEpisode,
+    latestDepthPct,
+    currentDeclineDays,
+    troughShallowPct,
+    troughDeepestPct,
+    medianTroughPct,
+    avgDrawdownDays,
+    avgRecoveryDays,
+    maxRecoveryDays,
+    currentPosition
+  }
+}
+
 /** 日收益序列（小数，非百分比）：(今/昨 − 1) */
 export function dailyReturns(navs: number[]): number[] {
   const out: number[] = []
