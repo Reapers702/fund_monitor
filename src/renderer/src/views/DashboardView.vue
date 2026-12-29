@@ -258,6 +258,26 @@ function fmtMoney(v: number | null | undefined): string {
   return v.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 }
 
+/** 含今日预估的持有/盈亏：在最新净值市值与浮盈上叠加今日盘中估值涨跌。
+ *  口径：今日预估盈亏 = 持有金额 × 估值涨幅；预估盈亏 = 浮盈 + 今日预估盈亏，
+ *  百分比以总成本为分母，与「持仓盈亏」行保持一致。缺估值/缺市值时不产出（该行隐藏）。 */
+const estHoldings = computed(() => {
+  const m: Record<string, { value: number; pnl: number; pct: number | null; todayPnl: number }> = {}
+  for (const f of funds.value) {
+    const pos = f.pos
+    if (!pos || pos.marketValue === null || f.estPct === null || Number.isNaN(f.estPct)) continue
+    const todayPnl = (pos.marketValue * f.estPct) / 100
+    const pnl = (pos.floatingPnl ?? 0) + todayPnl
+    m[f.code] = {
+      value: pos.marketValue + todayPnl,
+      pnl,
+      pct: pos.totalCost > 0 ? (pnl / pos.totalCost) * 100 : null,
+      todayPnl
+    }
+  }
+  return m
+})
+
 /** 份额：缺最新净值（持有金额算不出）时退回展示持仓份额 */
 function fmtShares(v: number): string {
   return v.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -507,22 +527,53 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-if="f.pos" class="holding">
-            <span class="holding-item">
-              <span class="holding-label">持有</span>
-              <span v-if="f.pos.marketValue !== null" class="holding-amount"
-                >¥{{ fmtMoney(f.pos.marketValue) }}</span
-              >
-              <span v-else class="holding-amount">{{ fmtShares(f.pos.shares) }} 份</span>
-            </span>
-            <span class="holding-item" title="持仓浮动盈亏（按最新净值估算，不含已实现收益）">
-              <span class="holding-label">持仓盈亏</span>
-              <span class="holding-amount" :class="`v-${dirOf(f.pos.floatingPnl)}`">
-                {{ fmtSignedMoney(f.pos.floatingPnl) }}
+            <div class="holding-row">
+              <span class="holding-item">
+                <span class="holding-label">持有</span>
+                <span v-if="f.pos.marketValue !== null" class="holding-amount"
+                  >¥{{ fmtMoney(f.pos.marketValue) }}</span
+                >
+                <span v-else class="holding-amount">{{ fmtShares(f.pos.shares) }} 份</span>
               </span>
-              <span class="holding-pct" :class="`v-${dirOf(f.pos.pnlPct)}`">
-                {{ fmtPct(f.pos.pnlPct) }}
+              <span class="holding-item" title="持仓浮动盈亏（按最新净值估算，不含已实现收益）">
+                <span class="holding-label">持仓盈亏</span>
+                <span class="holding-amount" :class="`v-${dirOf(f.pos.floatingPnl)}`">
+                  {{ fmtSignedMoney(f.pos.floatingPnl) }}
+                </span>
+                <span class="holding-pct" :class="`v-${dirOf(f.pos.pnlPct)}`">
+                  {{ fmtPct(f.pos.pnlPct) }}
+                </span>
               </span>
-            </span>
+            </div>
+            <div
+              v-if="estHoldings[f.code]"
+              class="holding-est"
+              title="按盘中估值叠加后的持有与盈亏（估值非实际净值，最终以收盘净值为准）"
+            >
+              <div class="holding-row">
+                <span class="holding-item">
+                  <span class="holding-label">预估持有</span>
+                  <span class="holding-amount">¥{{ fmtMoney(estHoldings[f.code].value) }}</span>
+                </span>
+                <span class="holding-item">
+                  <span class="holding-label">预估盈亏</span>
+                  <span class="holding-amount" :class="`v-${dirOf(estHoldings[f.code].pnl)}`">
+                    {{ fmtSignedMoney(estHoldings[f.code].pnl) }}
+                  </span>
+                  <span class="holding-pct" :class="`v-${dirOf(estHoldings[f.code].pct)}`">
+                    {{ fmtPct(estHoldings[f.code].pct) }}
+                  </span>
+                </span>
+              </div>
+              <div class="holding-row holding-row-today">
+                <span class="holding-item" title="今日预估盈亏 = 持有金额 × 盘中估值涨幅">
+                  <span class="holding-label">今日预估</span>
+                  <span class="holding-amount" :class="`v-${dirOf(estHoldings[f.code].todayPnl)}`">
+                    {{ fmtSignedMoney(estHoldings[f.code].todayPnl) }}
+                  </span>
+                </span>
+              </div>
+            </div>
           </div>
 
           <div class="card-foot">
@@ -884,17 +935,47 @@ onBeforeUnmount(() => {
   color: var(--text-color-3);
 }
 
-/* 持仓行：持有金额 / 持仓盈亏（仅已持仓的基金显示） */
+/* 持仓区：第一行实收持有/盈亏，第二行叠加今日估值后的预估（仅已持仓的基金显示） */
 .holding {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(128, 128, 128, 0.06);
+}
+
+.holding-row {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
-  margin-top: 10px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: rgba(128, 128, 128, 0.06);
+}
+
+/* 预估区与实收行区分：虚线分隔 + 更小更浅一点的字，避免被当成实际收益 */
+.holding-est {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--divider-color);
+}
+
+/* 今日预估紧跟预估盈亏右对齐，表明它是预估盈亏里的当日部分 */
+.holding-row-today {
+  justify-content: flex-end;
+}
+
+.holding-est .holding-label {
+  font-size: 11px;
+}
+
+.holding-est .holding-amount {
+  font-size: 13px;
+  font-weight: 500;
+  opacity: 0.9;
 }
 
 .holding-item {
