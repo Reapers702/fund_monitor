@@ -259,7 +259,8 @@ export function parsePortfolioPlan(raw: string, validCodes: string[]): ParsedPor
     const scenario = scenarioText && (scenarioText.base || scenarioText.bear) ? scenarioText : null
 
     const cash = Math.max(0, Math.min(100, cashRaw))
-    const total = cash + Object.values(weights).reduce((a, b) => a + b, 0)
+    const weightSum = Object.values(weights).reduce((a, b) => a + b, 0)
+    const total = cash + weightSum
     if (total <= 0) {
       return {
         cashPct: 100,
@@ -272,12 +273,15 @@ export function parsePortfolioPlan(raw: string, validCodes: string[]): ParsedPor
         reason: asText(j.reason)
       }
     }
-    // 归一化到 100（模型偶尔差几个百分点，避免整条作废）
-    const scale = 100 / total
+    // 合计 >100 时按比例压缩，保证目标权重+现金=100；
+    // 合计 <100 时不能把基金权重等比放大（模型常把「保留现有仓位」写成当前占比，少出的部分应为现金），
+    // 否则会把「持有不动」错误变成「加仓」。
+    const scale = total > 100 ? 100 / total : 1
     const outW: Record<string, number> = {}
     for (const [code, w] of Object.entries(weights)) outW[code] = +(w * scale).toFixed(2)
+    const outCash = total > 100 ? cash * scale : Math.max(0, 100 - weightSum * scale)
     return {
-      cashPct: +(cash * scale).toFixed(2),
+      cashPct: +outCash.toFixed(2),
       weights: outW,
       categories,
       tranches: tranches.slice(0, 12),
@@ -309,7 +313,8 @@ const TREND_SYSTEM_PROMPT = `你是一位以趋势跟踪为主的 A 股场外基
    - 金额换算：系统会把目标权重按组合总资金换算成 100 元取整的买入/卖出金额并校验资金，你可以在 analysis 中写「按总资金约 X 万计，约加仓/减仓 Y 元」。
 输出且仅输出一个 JSON 对象（不要 markdown 代码块、不要额外文字）：
 {"cashPct": 数字, "allocations":[{"code":"6位基金代码","weightPct":数字,"reason":"不超过60字","analysis":"80~200字"}], "marketView":"不超过60字", "reason":"不超过300字"}
-约束：cashPct 与 weightPct 均为 0~100 数字，cashPct + ΣweightPct = 100；当前有持仓的基金即使目标配置为 0（清仓）也必须列入 allocations 并给出 reason/analysis；无持仓且不配置的基金不要列入；只能使用给定的基金代码。`
+约束：cashPct 与 weightPct 均为 0~100 数字，cashPct + ΣweightPct 必须严格等于 100（不想配置的仓位计入 cashPct）；当前有持仓的基金即使目标配置为 0（清仓）也必须列入 allocations 并给出 reason/analysis；无持仓且不配置的基金不要列入；只能使用给定的基金代码。
+自检：reason 中的操作方向必须与 weightPct 相对当前占比的变化一致（weightPct 明显高于当前占比 → 加仓；明显低于当前占比 → 减仓；基本持平 → 持有不动）。`
 
 const LONGHOLD_SYSTEM_PROMPT = `你是一位帮用户做长期组合修复的资深基金投顾。用户当前组合处于浮亏，但资金可以长期不动，目标是在用户可承受的回撤范围内，用 6~12 个月的分批操作把组合修复到目标收益（通常为回本），而不是追逐短期排名。
 你不是趋势交易员：不要因为单日波动、单周排名变化就要求换仓；也不要无条件摊平——摊平必须建立在“长期质地未坏”的证据上。
@@ -333,7 +338,8 @@ const LONGHOLD_SYSTEM_PROMPT = `你是一位帮用户做长期组合修复的资
    - 金额换算：系统会把目标权重按组合总资金换算成 100 元取整的买入/卖出金额并校验资金，你可以在 analysis 中写「按总资金约 X 万计，约加仓/减仓 Y 元」。
 输出且仅输出一个 JSON 对象（不要 markdown 代码块、不要额外文字）：
 {"cashPct": 数字, "allocations":[{"code":"6位基金代码","weightPct":数字,"category":"keep|dip|switch|trim","reason":"不超过60字","analysis":"80~200字"}], "tranches":[{"month":1,"amount":数字,"allocations":[{"code":"6位基金代码","amount":数字}]}], "riskRules":["...","..."], "scenario":{"base":"...","bear":"..."}, "marketView":"不超过60字", "reason":"不超过300字"}
-约束：cashPct 与 weightPct 均为 0~100 数字，cashPct + ΣweightPct = 100；allocation 必须覆盖每一只持仓基金并同时给出 reason 与 analysis；只能使用给定的基金代码；tranches 的月份连续且不超过用户期限。`
+约束：cashPct 与 weightPct 均为 0~100 数字，cashPct + ΣweightPct 必须严格等于 100（减仓/换仓卖出但暂不买入的回款必须计入 cashPct，不能平白少掉）；allocation 必须覆盖每一只持仓基金并同时给出 reason 与 analysis；只能使用给定的基金代码；tranches 的月份连续且不超过用户期限。
+自检：reason 中的操作方向必须与 weightPct 相对当前占比的变化一致（weightPct 明显高于当前占比 → 加仓；明显低于当前占比 → 减仓/清仓；基本持平 → 持有不动）。`
 
 interface PlanPromptMeta {
   date: string
@@ -797,15 +803,25 @@ export async function generatePortfolioPlan(
   let parsed: ParsedPortfolioPlan | null = null
   let lastRaw = ''
   let missingCodes: string[] = []
-  // 最多两次调用：第一次正常生成；若漏掉持仓基金，第二次带着遗漏清单要求补全
-  // （漏掉的持仓不能被当成“目标 0 = 无解释清仓”，且每只持仓都需要给出操作依据）。
+  let missingDetailCodes: string[] = []
+  // 最多两次调用：第一次正常生成；若漏掉持仓基金或缺少单只基金的 reason/analysis，
+  // 第二次带着遗漏清单要求补全（漏掉的持仓不能被当成“目标 0 = 无解释清仓”）。
   for (let attempt = 0; attempt < 2; attempt++) {
-    const retryHint =
-      attempt === 0
-        ? ''
-        : missingCodes.length > 0
-          ? `\n注意：上一次输出遗漏了以下持仓基金：${missingCodes.join('、')}，必须在 allocations 中补齐 weightPct、reason 与 analysis${style.id === 'longhold' ? ' 以及 category' : ''}；只输出一个严格合法的 JSON 对象。`
-          : '\n注意：只输出一个严格合法的 JSON 对象。'
+    const hints: string[] = []
+    if (attempt > 0) {
+      if (missingCodes.length > 0) {
+        hints.push(
+          `上一次输出遗漏了以下持仓基金：${missingCodes.join('、')}，必须在 allocations 中补齐 weightPct、reason 与 analysis${style.id === 'longhold' ? ' 以及 category' : ''}`
+        )
+      }
+      if (missingDetailCodes.length > 0) {
+        hints.push(
+          `以下基金缺少 reason 或 analysis，必须补齐具体操作逻辑与数据依据：${missingDetailCodes.join('、')}`
+        )
+      }
+      if (hints.length === 0) hints.push('只输出一个严格合法的 JSON 对象')
+    }
+    const retryHint = hints.length > 0 ? `\n注意：${hints.join('；')}。只输出一个严格合法的 JSON 对象。` : ''
     const raw = await chatComplete(
       [
         { role: 'system', content: style.systemPrompt },
@@ -824,6 +840,22 @@ export async function generatePortfolioPlan(
       missingCodes = missing
       parsed = null
       continue
+    }
+    if (attempt === 0) {
+      // 只对需要出现在方案里的基金校验；第二次仍缺失则接受解析结果，兜底文案在落盘前补齐
+      const missingDetail = fundData
+        .filter((f) => {
+          const inPlan = (parsed!.weights[f.code] ?? 0) > 0 || heldCodes.has(f.code)
+          if (!inPlan) return false
+          const info = parsed!.categories[f.code]
+          return !info?.reason || !info?.analysis
+        })
+        .map((f) => f.code)
+      if (missingDetail.length > 0) {
+        missingDetailCodes = missingDetail
+        parsed = null
+        continue
+      }
     }
     break
   }
@@ -901,6 +933,13 @@ export async function generatePortfolioPlan(
   for (const it of items) it.targetPct = +(it.targetPct * overScale).toFixed(2)
   items.sort((a, b) => b.targetPct - a.targetPct || b.currentValue - a.currentValue)
 
+  // 模型偶发漏掉单只基金的 reason/analysis 时，用已算好的金额与指标生成兜底说明，保证页面不出现空白
+  const fundByCode = new Map(fundData.map((f) => [f.code, f]))
+  for (const it of items) {
+    if (!it.reason) it.reason = fallbackReason(it)
+    if (!it.analysis) it.analysis = fallbackAnalysis(it, fundByCode.get(it.code))
+  }
+
   const cashPct = Math.max(0, +(100 - items.reduce((s, x) => s + x.targetPct, 0)).toFixed(2))
   const cashAmount = (cashPct / 100) * totalCapital
   const buyTotal = items.reduce((s, x) => s + x.buyAmount, 0)
@@ -964,6 +1003,41 @@ const CATEGORY_LABEL: Record<PlanCategory, string> = {
   dip: '分批摊薄',
   switch: '换仓',
   trim: '减仓'
+}
+
+function planActionLabel(it: PortfolioPlanItem): string {
+  if (it.buyAmount > 0) return `加仓 ${yuan(it.buyAmount)} 元`
+  if (it.sellAmount > 0) return `减仓 ${yuan(it.sellAmount)} 元`
+  return '持有不动'
+}
+
+function fallbackReason(it: PortfolioPlanItem): string {
+  return `${planActionLabel(it)}（占比 ${it.currentPct.toFixed(1)}% → ${it.targetPct.toFixed(1)}%）`
+}
+
+/** 模型漏给 analysis 时的兜底：用已算好的指标与金额拼出可核对的依据 */
+function fallbackAnalysis(it: PortfolioPlanItem, f: FundPlanData | undefined): string {
+  if (!f) return `${planActionLabel(it)}，目标占比 ${it.targetPct.toFixed(1)}%。`
+  const parts: string[] = []
+  parts.push(
+    `走势：近20日 ${pct(f.ret20)}、20日线偏离 ${pct(f.ma20Dev)}、相对沪深300超额 ${pct(f.excess20)}`
+  )
+  if (f.cost !== null || it.currentValue > 0) {
+    parts.push(
+      `持仓：当前占比 ${it.currentPct.toFixed(1)}%、成本 ${f.cost === null ? '--' : f.cost.toFixed(4)}、浮动收益率 ${pct(f.pnlPct)}`
+    )
+  } else {
+    parts.push(`持仓：当前未持有，目标占比 ${it.targetPct.toFixed(1)}%`)
+  }
+  if (f.annRet !== null || f.sharpe !== null || f.maxDD !== null) {
+    parts.push(
+      `长期：年化 ${pct(f.annRet)}、夏普 ${f.sharpe === null ? '--' : f.sharpe.toFixed(2)}、最大回撤 ${pct(f.maxDD)}`
+    )
+  }
+  if (f.pePctl !== null || f.pbPctl !== null) parts.push(valuationText(f))
+  if (f.news.length > 0) parts.push(`新闻：${f.news[0].title.slice(0, 40)}`)
+  parts.push(`操作：${planActionLabel(it)}，占比 ${it.currentPct.toFixed(1)}% → ${it.targetPct.toFixed(1)}%`)
+  return `${parts.join('；')}。`
 }
 
 function countCategories(items: PortfolioPlanItem[]): string {

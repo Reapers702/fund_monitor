@@ -770,8 +770,13 @@ onMounted(load)
                         {{ fmtPctPlain(it.reboundNeededAfterPct) }}）
                       </span>
                     </div>
-                    <div v-if="it.reason" class="plan-item-reason">{{ it.reason }}</div>
-                    <div v-if="it.analysis" class="plan-item-analysis">{{ it.analysis }}</div>
+                    <div v-if="it.reason || it.analysis" class="plan-item-logic">
+                      <span class="plan-logic-tag">加减仓逻辑</span>
+                      <div class="plan-logic-body">
+                        <div v-if="it.reason" class="plan-item-reason">{{ it.reason }}</div>
+                        <div v-if="it.analysis" class="plan-item-analysis">{{ it.analysis }}</div>
+                      </div>
+                    </div>
                   </td>
                   <td>{{ fmtPctPlain(it.currentPct) }}</td>
                   <td>{{ fmtPctPlain(it.targetPct) }}</td>
@@ -1507,20 +1512,42 @@ onMounted(load)
   color: var(--text-color-3);
 }
 
+.plan-item-logic {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-left: 2px solid var(--primary-color, #2080f0);
+  border-radius: 4px;
+  background: rgba(128, 128, 128, 0.06);
+  max-width: 560px;
+}
+
+.plan-logic-tag {
+  flex: none;
+  font-size: 11px;
+  line-height: 18px;
+  color: var(--primary-color, #2080f0);
+  white-space: nowrap;
+}
+
+.plan-logic-body {
+  min-width: 0;
+}
+
 .plan-item-reason {
-  margin-top: 4px;
   font-size: 12px;
-  line-height: 1.5;
-  color: var(--text-color-2);
-  max-width: 420px;
+  line-height: 1.6;
+  color: var(--text-color-1);
+  font-weight: 500;
 }
 
 .plan-item-analysis {
-  margin-top: 4px;
+  margin-top: 2px;
   font-size: 12px;
   line-height: 1.7;
-  color: var(--text-color-3);
-  max-width: 520px;
+  color: var(--text-color-2);
   white-space: pre-line;
 }
 

@@ -79,6 +79,39 @@ describe('parsePortfolioPlan', () => {
     expect(p!.categories['012857']!.reason).toBe('清仓：趋势破坏')
     expect(p!.categories['012857']!.analysis).toContain('触发止损')
   })
+
+  it('权重+现金不足 100 时不放大基金权重，余额计入现金（避免把持有变成加仓）', () => {
+    const p = parsePortfolioPlan(
+      JSON.stringify({
+        cashPct: 12,
+        allocations: [
+          { code: '012414', weightPct: 30 },
+          { code: '012857', weightPct: 20 }
+        ]
+      }),
+      CODES
+    )
+    expect(p).not.toBeNull()
+    expect(p!.weights).toEqual({ '012414': 30, '012857': 20 })
+    expect(p!.cashPct).toBe(50)
+  })
+
+  it('权重+现金超过 100 时等比压缩', () => {
+    const p = parsePortfolioPlan(
+      JSON.stringify({
+        cashPct: 20,
+        allocations: [
+          { code: '012414', weightPct: 60 },
+          { code: '012857', weightPct: 40 }
+        ]
+      }),
+      CODES
+    )
+    expect(p).not.toBeNull()
+    expect(p!.weights['012414']).toBeCloseTo(50, 1)
+    expect(p!.weights['012857']).toBeCloseTo(33.33, 1)
+    expect(p!.cashPct).toBeCloseTo(16.67, 1)
+  })
 })
 
 describe('parsePortfolioPlan（长期修复风格）', () => {
