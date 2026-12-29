@@ -25,6 +25,8 @@ export interface FundMetrics {
   winRate: number | null // 日度上涨占比 %
   ret20: number | null // 近 20 日涨跌 %
   ret60: number | null
+  ret250: number | null // 近 250 日（约 1 年）涨跌 %；长周期风格用
+  ret750: number | null // 近 750 日（约 3 年）涨跌 %；样本不足为 null
   ma20: number | null // 20 日均线
   aboveMa20: boolean | null // 最新净值是否站上 20 日均线
 }
@@ -97,7 +99,10 @@ export function annualizedReturnPct(periodPct: number | null, tradingDays: numbe
 }
 
 /** 夏普比率（年化）=（年化收益 − 无风险利率）/ 年化波动率 */
-export function sharpeRatio(annualizedReturn: number | null, annualizedVol: number | null): number | null {
+export function sharpeRatio(
+  annualizedReturn: number | null,
+  annualizedVol: number | null
+): number | null {
   if (annualizedReturn === null || annualizedVol === null || annualizedVol <= 0) return null
   return round((annualizedReturn - RISK_FREE_ANNUAL_PCT) / annualizedVol, 2)
 }
@@ -107,7 +112,9 @@ export function sharpeRatio(annualizedReturn: number | null, annualizedVol: numb
  * 建议传入不少于 60 个交易日以获得有意义的年化/夏普；不足则对应字段为 null。
  */
 export function computeFundMetrics(nav: NavLike[]): FundMetrics {
-  const points = [...nav].filter((p) => Number.isFinite(p.nav) && p.nav > 0).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
+  const points = [...nav]
+    .filter((p) => Number.isFinite(p.nav) && p.nav > 0)
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
   const navs = points.map((p) => p.nav)
   const sampleDays = Math.max(0, navs.length - 1)
 
@@ -133,9 +140,12 @@ export function computeFundMetrics(nav: NavLike[]): FundMetrics {
     sharpe: sharpeRatio(annRet, vol),
     maxDrawdown: maxDrawdownPct(navs),
     currentDrawdown: currentDrawdownPct(navs),
-    winRate: rets.length > 0 ? round((rets.filter((r) => r > 0).length / rets.length) * 100, 1) : null,
+    winRate:
+      rets.length > 0 ? round((rets.filter((r) => r > 0).length / rets.length) * 100, 1) : null,
     ret20: tailRet(20),
     ret60: tailRet(60),
+    ret250: tailRet(250),
+    ret750: tailRet(750),
     ma20,
     aboveMa20: ma20 !== null && last !== null ? last >= ma20 : null
   }
@@ -178,7 +188,12 @@ export function computeRelativeStrength(
     if (common.length < w + 1) return { window: w, fundRet: null, benchRet: null, excess: null }
     const f = periodReturnPct(alignedFund.slice(-(w + 1)))
     const b = periodReturnPct(alignedBench.slice(-(w + 1)))
-    return { window: w, fundRet: f, benchRet: b, excess: f !== null && b !== null ? round(f - b) : null }
+    return {
+      window: w,
+      fundRet: f,
+      benchRet: b,
+      excess: f !== null && b !== null ? round(f - b) : null
+    }
   })
 
   return { benchmark, commonDays: common.length, windows: out }
@@ -196,8 +211,12 @@ export function formatMetricsBlock(m: FundMetrics, rs: RelativeStrength | null):
   if (rs) {
     const ws = rs.windows
       .filter((w) => w.excess !== null)
-      .map((w) => `近 ${w.window} 日超额 ${pct(w.excess)}（基金 ${pct(w.fundRet)} / ${rs.benchmark} ${pct(w.benchRet)}）`)
-    if (ws.length > 0) lines.push(`相对${rs.benchmark}（对齐 ${rs.commonDays} 个交易日）：${ws.join('｜')}`)
+      .map(
+        (w) =>
+          `近 ${w.window} 日超额 ${pct(w.excess)}（基金 ${pct(w.fundRet)} / ${rs.benchmark} ${pct(w.benchRet)}）`
+      )
+    if (ws.length > 0)
+      lines.push(`相对${rs.benchmark}（对齐 ${rs.commonDays} 个交易日）：${ws.join('｜')}`)
   }
   return lines.join('\n')
 }

@@ -1,8 +1,9 @@
 // AI 组合全局配置建议：一次性看全部自选基金（趋势/估值/新闻/当前持仓/资金），
-// 输出未来 2~4 周的目标权重（含现金），解决"逐基金分析只看到单只基金、看不到相对强弱"的问题。
-//
+// 输出目标权重（含现金）。这里是「风格注册表」——每种风格自包含提示词、取数窗口与输出解析约束：
+//   trend    趋势轮动（2~4 周）：双周/月度调仓，趋势筛选 + 现金防守；
+//   longhold 长期修复（回本计划）：6~12 个月，按质地分类 + 分批摊薄 + 认错条件。
 // 设计依据（scripts/replay-prompt.mjs 历史回放）：
-//   - 日频调仓会被 C 类基金 <7 天 1.5% 赎回费吃掉 5%~8% 收益；因此本建议面向双周/月度调仓；
+//   - 日频调仓会被 C 类基金 <7 天 1.5% 赎回费吃掉 5%~8% 收益；因此本建议面向低频调仓；
 //   - "趋势筛选（近20日>0 且站上20日线）+ 低换手 + 现金防守"在两段历史窗口均跑赢等权基准；
 //   - 新闻只用于风险否决，不作为追涨依据。
 import type { Pool } from 'pg'
@@ -15,8 +16,65 @@ import { computeFundMetrics, computeRelativeStrength } from './analyzer/metrics'
 import { BENCHMARK_NAME, loadBenchmarkNav } from './crawler/benchmark'
 import { loadIndexValuation } from './analyzer/valuation'
 import { computeCapitalSummary, listPositions, listTrades } from './position/position'
+import type { CapitalSummary } from './position/position'
 import { todayStr } from './analyzer/analyze'
 import { loadConfig } from './config'
+
+// ---------- 风格定义 ----------
+
+export type PlanStyleId = 'trend' | 'longhold'
+
+/** 长期修复风格的每只基金处置分类 */
+export type PlanCategory = 'keep' | 'dip' | 'switch' | 'trim'
+
+export interface PlanStyleInfo {
+  id: PlanStyleId
+  name: string
+  shortName: string
+  description: string
+}
+
+/** 生成参数（UI 输入项；全部可选，缺省用默认值） */
+export interface PlanInput {
+  style?: PlanStyleId
+  /** 本次可用资金（元）；不传 = 用「计划投入 − 已投入本金」的剩余闲钱 */
+  availableCash?: number | null
+  /** 可长拿期限（月），长期修复风格用 */
+  horizonMonths?: number | null
+  /** 目标收益率 %（0 = 回本） */
+  targetReturnPct?: number | null
+  /** 可承受最大回撤 % */
+  maxDrawdownPct?: number | null
+  /** 每月可追加投入（元）；null/不传 = 剩余闲钱 ÷ 期限 */
+  monthlyAddAmount?: number | null
+  /** 是否允许换仓（卖出弱质地基金） */
+  allowSwitch?: boolean
+}
+
+export interface PlanAssumptions {
+  horizonMonths: number
+  targetReturnPct: number
+  maxDrawdownPct: number
+  allowSwitch: boolean
+  /** 本次可动用的资金（元）；未设计划投入且未覆盖时为 null */
+  availableCash: number | null
+  /** 每月计划追加（元）；null = 由可用资金按期数均摊 */
+  monthlyAddAmount: number | null
+  /** 当前组合浮动收益率 % */
+  currentPnlPct: number | null
+}
+
+export interface PlanTrancheItem {
+  code: string
+  amount: number
+}
+
+/** 分批计划：month 为 YYYY-MM */
+export interface PlanTranche {
+  month: string
+  amount: number
+  allocations: PlanTrancheItem[]
+}
 
 export interface PortfolioPlanItem {
   code: string
@@ -31,6 +89,13 @@ export interface PortfolioPlanItem {
   action: 'buy' | 'sell' | 'hold'
   /** 卖出但该基金近 7 天有买入时的赎回费提醒 */
   feeWarning: string | null
+  /** 长期修复风格：处置分类；趋势风格为 null */
+  category: PlanCategory | null
+  /** 该基金理由（长期修复风格） */
+  reason: string | null
+  cost: number | null
+  pnlPct: number | null
+  holdingDays: number | null
 }
 
 export interface PortfolioPlan {
@@ -38,6 +103,10 @@ export interface PortfolioPlan {
   tradeDate: string
   createdAt: string
   model: string
+  style: PlanStyleId
+  styleName: string
+  horizonMonths: number | null
+  assumptions: PlanAssumptions | null
   /** 资金口径：有「计划投入」用计划投入，否则用当前市值 */
   totalCapital: number
   capitalBasis: 'budget' | 'marketValue'
@@ -45,6 +114,9 @@ export interface PortfolioPlan {
   cashAmount: number
   currentCash: number
   items: PortfolioPlanItem[]
+  tranches: PlanTranche[]
+  riskRules: string[]
+  scenario: { base: string; bear: string } | null
   marketView: string
   reason: string
   summary: string
@@ -54,8 +126,26 @@ export interface ParsedPortfolioPlan {
   cashPct: number
   /** code -> 目标占比 %（0~100，基金合计 ≤ 100） */
   weights: Record<string, number>
+  /** code -> 分类与理由（长期修复风格才有） */
+  categories: Record<string, { category: PlanCategory | null; reason: string | null }>
+  /** 分批计划（月份序号从 1 开始，落盘时再转成 YYYY-MM） */
+  tranches: { month: number; amount: number; allocations: PlanTrancheItem[] }[]
+  riskRules: string[]
+  scenario: { base: string; bear: string } | null
   marketView: string
   reason: string
+}
+
+const PLAN_CATEGORIES: readonly PlanCategory[] = ['keep', 'dip', 'switch', 'trim']
+
+function parseCategory(v: unknown): PlanCategory | null {
+  return typeof v === 'string' && (PLAN_CATEGORIES as readonly string[]).includes(v)
+    ? (v as PlanCategory)
+    : null
+}
+
+function asText(v: unknown, max = 160): string {
+  return typeof v === 'string' ? v.trim().slice(0, max) : ''
 }
 
 /** 解析模型输出的组合配置 JSON；非法/空返回 null */
@@ -67,28 +157,80 @@ export function parsePortfolioPlan(raw: string, validCodes: string[]): ParsedPor
     const j = JSON.parse(m[0]) as {
       cashPct?: unknown
       allocations?: unknown
+      tranches?: unknown
+      riskRules?: unknown
+      scenario?: unknown
       marketView?: unknown
       reason?: unknown
     }
     const cashRaw = Number(j.cashPct)
     if (!Number.isFinite(cashRaw)) return null
+
     const allocations = Array.isArray(j.allocations) ? j.allocations : []
     const weights: Record<string, number> = {}
+    const categories: ParsedPortfolioPlan['categories'] = {}
     for (const a of allocations) {
-      const item = a as { code?: unknown; weightPct?: unknown }
+      const item = a as {
+        code?: unknown
+        weightPct?: unknown
+        category?: unknown
+        reason?: unknown
+      }
       const code = String(item?.code ?? '').trim()
       const w = Number(item?.weightPct)
       if (!validCodes.includes(code) || !Number.isFinite(w)) continue
       weights[code] = (weights[code] ?? 0) + Math.max(0, Math.min(100, w))
+      const reason = asText(item.reason, 120)
+      const category = parseCategory(item.category)
+      if (category || reason) categories[code] = { category, reason: reason || null }
     }
+
+    // 分批计划：月份 1~24，金额非法时用分配明细合计兜底；只保留给定基金代码
+    const tranches: ParsedPortfolioPlan['tranches'] = []
+    for (const t of Array.isArray(j.tranches) ? j.tranches : []) {
+      const item = t as { month?: unknown; amount?: unknown; allocations?: unknown }
+      const month = Math.round(Number(item.month))
+      if (!Number.isFinite(month) || month < 1 || month > 24) continue
+      const allocs: PlanTrancheItem[] = []
+      for (const a of Array.isArray(item.allocations) ? item.allocations : []) {
+        const ai = a as { code?: unknown; amount?: unknown }
+        const code = String(ai?.code ?? '').trim()
+        const amount = Number(ai?.amount)
+        if (!validCodes.includes(code) || !Number.isFinite(amount) || amount <= 0) continue
+        allocs.push({ code, amount: Math.round(amount) })
+      }
+      const rawAmount = Number(item.amount)
+      const amount =
+        Number.isFinite(rawAmount) && rawAmount > 0
+          ? Math.round(rawAmount)
+          : allocs.reduce((s, x) => s + x.amount, 0)
+      if (amount <= 0) continue
+      tranches.push({ month, amount, allocations: allocs })
+    }
+    tranches.sort((a, b) => a.month - b.month)
+
+    const riskRules = (Array.isArray(j.riskRules) ? j.riskRules : [])
+      .map((x) => asText(x, 160))
+      .filter((x) => x !== '')
+      .slice(0, 6)
+
+    const sc = j.scenario as { base?: unknown; bear?: unknown } | undefined
+    const scenarioText =
+      sc && typeof sc === 'object' ? { base: asText(sc.base), bear: asText(sc.bear) } : null
+    const scenario = scenarioText && (scenarioText.base || scenarioText.bear) ? scenarioText : null
+
     const cash = Math.max(0, Math.min(100, cashRaw))
     const total = cash + Object.values(weights).reduce((a, b) => a + b, 0)
     if (total <= 0) {
       return {
         cashPct: 100,
         weights: {},
-        marketView: String(j.marketView ?? ''),
-        reason: String(j.reason ?? '')
+        categories,
+        tranches: tranches.slice(0, 12),
+        riskRules,
+        scenario,
+        marketView: asText(j.marketView),
+        reason: asText(j.reason)
       }
     }
     // 归一化到 100（模型偶尔差几个百分点，避免整条作废）
@@ -98,15 +240,21 @@ export function parsePortfolioPlan(raw: string, validCodes: string[]): ParsedPor
     return {
       cashPct: +(cash * scale).toFixed(2),
       weights: outW,
-      marketView: String(j.marketView ?? '').trim(),
-      reason: String(j.reason ?? '').trim()
+      categories,
+      tranches: tranches.slice(0, 12),
+      riskRules,
+      scenario,
+      marketView: asText(j.marketView),
+      reason: asText(j.reason)
     }
   } catch {
     return null
   }
 }
 
-const SYSTEM_PROMPT = `你是一位以趋势跟踪为主的 A 股场外基金组合经理，负责对用户的全部自选基金做全局资产配置。你看到的是全池数据（不是单只基金），请做出组合层面的目标权重决策。
+// ---------- 提示词与取数（每种风格自包含） ----------
+
+const TREND_SYSTEM_PROMPT = `你是一位以趋势跟踪为主的 A 股场外基金组合经理，负责对用户的全部自选基金做全局资产配置。你看到的是全池数据（不是单只基金），请做出组合层面的目标权重决策。
 目标：未来 2~4 周（双周/月度调仓）让组合收益尽可能高，同时控制最大回撤。现金视为无风险资产，收益为 0。场外基金持有不足 7 个自然日通常收 1.5% 赎回费，因此必须低换手。
 决策框架：
 1. 趋势筛选：只配置“近20日收益 > 0”且“最新净值站在20日均线之上”的基金；没有基金满足 → 100% 现金。
@@ -119,6 +267,67 @@ const SYSTEM_PROMPT = `你是一位以趋势跟踪为主的 A 股场外基金组
 输出且仅输出一个 JSON 对象（不要 markdown 代码块、不要额外文字）：
 {"cashPct": 数字, "allocations":[{"code":"6位基金代码","weightPct":数字}], "marketView":"不超过40字", "reason":"不超过150字"}
 约束：cashPct 与 weightPct 均为 0~100 数字，cashPct + ΣweightPct = 100；不配置的基金不要列入；只能使用给定的基金代码。`
+
+const LONGHOLD_SYSTEM_PROMPT = `你是一位帮用户做长期组合修复的资深基金投顾。用户当前组合处于浮亏，但资金可以长期不动，目标是在用户可承受的回撤范围内，用 6~12 个月的分批操作把组合修复到目标收益（通常为回本），而不是追逐短期排名。
+你不是趋势交易员：不要因为单日波动、单周排名变化就要求换仓；也不要无条件摊平——摊平必须建立在“长期质地未坏”的证据上。
+决策框架：
+1. 先定质地，再定动作。逐个基金按证据分类：
+   - keep（保留不动）：长期年化收益与回撤可接受、估值分位不贵、当前权重合适；短期弱但长期逻辑未坏。
+   - dip（分批摊薄）：长期年化/夏普处于池内中上、当前回撤已较深（如自高点回撤超过 15%）且估值分位不高，用按月小额定投摊低成本；禁止一次性满仓补。
+   - switch（换仓）：长期明显跑输（近3年弱于池内同类或基准）、估值分位偏高、重仓股出现基本面恶化、或该基金长期风险收益比明显劣于池内替代品；卖出后换到池内长期更优的基金。若用户不允许换仓，则只能 reduce/keep，不得给 switch。
+   - trim（减仓）：当前权重已超过合理上限（单只建议不超过 30%）、或需要腾出现金以控制组合回撤。
+2. 分批节奏：按 tranches 给出每月的投入计划，月份从 1 开始连续编号。首月投入不超过本次可用资金的 40%；全程至少保留 10% 现金（除非用户目标期限很短或可用资金很小）。每月投入不得超过「每月可追加 + 可用资金均摊」的 1.5 倍。
+3. 回撤纪律：组合层面必须与用户可承受最大回撤对齐——若继续摊薄会让组合回撤超过该上限，应提高现金比例或减少摊薄额；在理由中说明取舍。
+4. 认错条件：riskRules 必须给出 3~5 条可执行的退出/停止条件，例如：单只基金连续 2 个季度跑输基准、跌破 120 日均线且 20 日内未修复、重仓股出现业绩暴雷/大额减持/监管处罚、组合回撤触及可承受上限 → 停止摊薄并减仓。
+5. 情景：scenario 给出 base（基准情景，按期修复的大致路径）与 bear（悲观情景，继续下跌时如何应对），各不超过 60 字；不得承诺回本。
+6. 赎回费约束：近7天有买入的基金不要建议立即卖出（1.5% 赎回费），除非触发认错条件；可在理由中说明延后。
+7. 数据缺失：长期数据不足（如近3年为空）时降低该基金摊薄比例，归为 keep 或更小的 dip，并在理由中说明“长期数据不足”。
+8. 新闻只作风险否决，不作为加仓理由；估值低不等于值得摊平，必须与长期质地同时成立。
+9. 只依据提供的数据判断，不编造未提供的信息。
+输出且仅输出一个 JSON 对象（不要 markdown 代码块、不要额外文字）：
+{"cashPct": 数字, "allocations":[{"code":"6位基金代码","weightPct":数字,"category":"keep|dip|switch|trim","reason":"不超过40字"}], "tranches":[{"month":1,"amount":数字,"allocations":[{"code":"6位基金代码","amount":数字}]}], "riskRules":["...","..."], "scenario":{"base":"...","bear":"..."}, "marketView":"不超过40字", "reason":"不超过150字"}
+约束：cashPct 与 weightPct 均为 0~100 数字，cashPct + ΣweightPct = 100；allocation 必须覆盖每一只持仓基金；只能使用给定的基金代码；tranches 的月份连续且不超过用户期限。`
+
+interface PlanPromptMeta {
+  date: string
+  totalCapital: number
+  capitalBasis: 'budget' | 'marketValue'
+  marketValue: number
+  investedCost: number
+  spareCash: number | null
+  currentPnlPct: number | null
+  bench: { ret20: number | null; ma20Dev: number | null } | null
+}
+
+interface FundPlanData {
+  code: string
+  name: string
+  ret5: number | null
+  ret20: number | null
+  ret60: number | null
+  ret250: number | null
+  ret750: number | null
+  annRet: number | null
+  sharpe: number | null
+  vol: number | null
+  maxDD: number | null
+  currentDD: number | null
+  sampleDays: number
+  ma20Dev: number | null
+  ma60Dev: number | null
+  ma120Dev: number | null
+  excess20: number | null
+  excess60: number | null
+  pePctl: number | null
+  pbPctl: number | null
+  news: { title: string; summary: string; sentiment: string; date: string }[]
+  currentValue: number
+  currentPct: number
+  cost: number | null
+  pnlPct: number | null
+  holdingDays: number | null
+  recentBuy7d: boolean
+}
 
 function pct(v: number | null | undefined, digits = 1): string {
   if (v === null || v === undefined || Number.isNaN(v)) return '--'
@@ -140,51 +349,27 @@ function smaDev(nav: NavPoint[], n: number): number | null {
   return ma > 0 ? ((last - ma) / ma) * 100 : null
 }
 
-interface FundPlanData {
-  code: string
-  name: string
-  ret5: number | null
-  ret20: number | null
-  ret60: number | null
-  vol: number | null
-  maxDD: number | null
-  ma20Dev: number | null
-  ma60Dev: number | null
-  excess20: number | null
-  excess60: number | null
-  pePctl: number | null
-  pbPctl: number | null
-  news: { title: string; summary: string; sentiment: string; date: string }[]
-  currentValue: number
-  currentPct: number
-  recentBuy7d: boolean
-}
-
 function newsLine(n: { title: string; summary: string; sentiment: string; date: string }): string {
   const head = n.title || '(无标题)'
   const sum = n.summary ? `｜${n.summary.slice(0, 46)}` : ''
   return `[${n.date}|${n.sentiment || '未知情绪'}] ${head.slice(0, 42)}${sum}`
 }
 
-function buildUserPrompt(
-  planMeta: {
-    date: string
-    totalCapital: number
-    capitalBasis: 'budget' | 'marketValue'
-    marketValue: number
-    spareCash: number | null
-    bench: { ret20: number | null; ma20Dev: number | null } | null
-  },
-  funds: FundPlanData[]
-): string {
+function valuationText(f: FundPlanData): string {
+  return f.pePctl === null && f.pbPctl === null
+    ? '估值 --'
+    : `PE分位 ${f.pePctl === null ? '--' : (f.pePctl * 100).toFixed(0) + '%'} PB分位 ${f.pbPctl === null ? '--' : (f.pbPctl * 100).toFixed(0) + '%'}`
+}
+
+function buildTrendUserPrompt(meta: PlanPromptMeta, funds: FundPlanData[]): string {
   const lines: string[] = []
-  lines.push(`分析日期：${planMeta.date}（收盘后）。场外基金按下一交易日收盘净值成交。`)
+  lines.push(`分析日期：${meta.date}（收盘后）。场外基金按下一交易日收盘净值成交。`)
   lines.push(
-    `组合资金：计划口径总资金 ${planMeta.totalCapital.toFixed(0)} 元（${planMeta.capitalBasis === 'budget' ? '按「计划投入基金市场」' : '未设计划投入，按当前市值'}）；当前持仓市值 ${planMeta.marketValue.toFixed(0)} 元；当前闲置资金 ${planMeta.spareCash === null ? '未设置' : planMeta.spareCash.toFixed(0) + ' 元'}。`
+    `组合资金：计划口径总资金 ${meta.totalCapital.toFixed(0)} 元（${meta.capitalBasis === 'budget' ? '按「计划投入基金市场」' : '未设计划投入，按当前市值'}）；当前持仓市值 ${meta.marketValue.toFixed(0)} 元；当前闲置资金 ${meta.spareCash === null ? '未设置' : meta.spareCash.toFixed(0) + ' 元'}。`
   )
-  if (planMeta.bench) {
+  if (meta.bench) {
     lines.push(
-      `市场基准：沪深300 近20日 ${pct(planMeta.bench.ret20)}，相对20日均线 ${pct(planMeta.bench.ma20Dev)}。`
+      `市场基准：沪深300 近20日 ${pct(meta.bench.ret20)}，相对20日均线 ${pct(meta.bench.ma20Dev)}。`
     )
   }
   const qualified = funds.filter((f) => (f.ret20 ?? -1) > 0 && (f.ma20Dev ?? -1) > 0).length
@@ -194,13 +379,9 @@ function buildUserPrompt(
   lines.push('')
   lines.push('基金池（截至 T 收盘；当前占比=当前市值/总资金口径；估值分位为 0~100% 越低越便宜）：')
   for (const f of funds) {
-    const val =
-      f.pePctl === null && f.pbPctl === null
-        ? '估值 --'
-        : `PE分位 ${f.pePctl === null ? '--' : (f.pePctl * 100).toFixed(0) + '%'} PB分位 ${f.pbPctl === null ? '--' : (f.pbPctl * 100).toFixed(0) + '%'}`
     lines.push(
       `${f.code} ${f.name}｜当前占比 ${f.currentPct.toFixed(1)}%${f.currentValue > 0 ? `（${f.currentValue.toFixed(0)}元）` : ''}${f.recentBuy7d ? ' [近7天有买入]' : ''}\n` +
-        `  近5日 ${pct(f.ret5)}｜近20日 ${pct(f.ret20)}｜近60日 ${pct(f.ret60)}｜20日线偏离 ${pct(f.ma20Dev)}｜60日线偏离 ${pct(f.ma60Dev)}｜波动 ${f.vol === null ? '--' : f.vol.toFixed(1) + '%'}｜最大回撤 ${pct(f.maxDD)}｜超额20/60日 ${pct(f.excess20)}/${pct(f.excess60)}｜${val}`
+        `  近5日 ${pct(f.ret5)}｜近20日 ${pct(f.ret20)}｜近60日 ${pct(f.ret60)}｜20日线偏离 ${pct(f.ma20Dev)}｜60日线偏离 ${pct(f.ma60Dev)}｜波动 ${f.vol === null ? '--' : f.vol.toFixed(1) + '%'}｜最大回撤 ${pct(f.maxDD)}｜超额20/60日 ${pct(f.excess20)}/${pct(f.excess60)}｜${valuationText(f)}`
     )
     if (f.news.length > 0) {
       lines.push(`  近期新闻：${f.news.slice(0, 2).map(newsLine).join(' ；')}`)
@@ -216,12 +397,148 @@ function buildUserPrompt(
   return lines.join('\n')
 }
 
+function buildLongHoldUserPrompt(
+  meta: PlanPromptMeta,
+  funds: FundPlanData[],
+  a: PlanAssumptions
+): string {
+  const lines: string[] = []
+  lines.push(`分析日期：${meta.date}（收盘后）。场外基金按下一交易日收盘净值成交。`)
+  lines.push(
+    `组合现状：计划口径总资金 ${meta.totalCapital.toFixed(0)} 元（${meta.capitalBasis === 'budget' ? '按「计划投入基金市场」' : '未设计划投入，按当前市值'}）；已投入本金 ${meta.investedCost.toFixed(0)} 元；当前持仓市值 ${meta.marketValue.toFixed(0)} 元；浮动收益率 ${pct(meta.currentPnlPct)}；${a.availableCash === null ? '本次可用资金未设置（视为无新增资金，只能靠调仓修复）' : `本次可用资金 ${a.availableCash.toFixed(0)} 元`}。`
+  )
+  lines.push(
+    `用户约束：可长拿期限 ${a.horizonMonths} 个月；目标收益率 ${a.targetReturnPct >= 0 ? '+' : ''}${a.targetReturnPct}%；可承受最大回撤 ${a.maxDrawdownPct}%；每月可追加 ${a.monthlyAddAmount === null ? `未指定（按可用资金 ÷ ${a.horizonMonths} 个月均摊）` : a.monthlyAddAmount.toFixed(0) + ' 元'}；${a.allowSwitch ? '允许换仓（可卖出弱质地基金换入池内更优标的）' : '不允许换仓（只能保留/摊薄/减仓，不要给 switch）'}。`
+  )
+  if (meta.bench) {
+    lines.push(
+      `市场基准：沪深300 近20日 ${pct(meta.bench.ret20)}，相对20日均线 ${pct(meta.bench.ma20Dev)}。`
+    )
+  }
+  lines.push('')
+  lines.push(
+    '基金池（截至 T 收盘；当前占比=当前市值/总资金；长期指标基于全部可用历史净值，样本不足会显示 --）：'
+  )
+  for (const f of funds) {
+    const hold = f.holdingDays === null ? '未持有' : `持有约 ${f.holdingDays} 天`
+    lines.push(
+      `${f.code} ${f.name}｜当前占比 ${f.currentPct.toFixed(1)}%（${f.currentValue.toFixed(0)}元）｜成本 ${f.cost === null ? '--' : f.cost.toFixed(4)}｜浮动收益率 ${pct(f.pnlPct)}｜${hold}${f.recentBuy7d ? ' [近7天有买入]' : ''}\n` +
+        `  长期：近1年 ${pct(f.ret250)}｜近3年 ${pct(f.ret750)}｜年化 ${pct(f.annRet)}（样本 ${f.sampleDays} 个交易日）｜最大回撤 ${pct(f.maxDD)}｜当前回撤 ${pct(f.currentDD)}｜夏普 ${f.sharpe === null ? '--' : f.sharpe.toFixed(2)}｜年化波动 ${f.vol === null ? '--' : f.vol.toFixed(1) + '%'}\n` +
+        `  短期：近5日 ${pct(f.ret5)}｜近20日 ${pct(f.ret20)}｜近60日 ${pct(f.ret60)}｜20日线偏离 ${pct(f.ma20Dev)}｜120日线偏离 ${pct(f.ma120Dev)}｜超额20/60日 ${pct(f.excess20)}/${pct(f.excess60)}｜${valuationText(f)}`
+    )
+    if (f.news.length > 0) {
+      lines.push(`  近期新闻：${f.news.slice(0, 2).map(newsLine).join(' ；')}`)
+    }
+  }
+  lines.push('')
+  lines.push(
+    '请给出「按质地区分 + 按月分批」的长期修复方案：每只持仓基金必须出现在 allocations 中并给出 category（keep/dip/switch/trim）与不超过 40 字的理由；tranches 给出每月投入金额与分配明细（月份从 1 开始连续，不超过用户期限，首月不超过可用资金 40%，全程至少保留 10% 现金）；riskRules 给 3~5 条可执行的认错/退出条件；scenario 给基准与悲观两种情景（不承诺回本）。'
+  )
+  lines.push(
+    '输出格式（只输出 JSON）：{"cashPct": 数字, "allocations":[{"code":"6位基金代码","weightPct":数字,"category":"keep|dip|switch|trim","reason":"不超过40字"}], "tranches":[{"month":1,"amount":数字,"allocations":[{"code":"6位基金代码","amount":数字}]}], "riskRules":["..."], "scenario":{"base":"...","bear":"..."}, "marketView":"不超过40字", "reason":"不超过150字"}；cashPct + ΣweightPct = 100；只使用上面出现的基金代码。'
+  )
+  return lines.join('\n')
+}
+
+interface PlanStyleRuntime extends PlanStyleInfo {
+  /** 取多少个交易日净值（trend 120；longhold 5 年） */
+  navDays: number
+  temperature: number
+  maxTokens: number
+  systemPrompt: string
+  buildUserPrompt(meta: PlanPromptMeta, funds: FundPlanData[], assumptions: PlanAssumptions): string
+}
+
+const PLAN_STYLES: Record<PlanStyleId, PlanStyleRuntime> = {
+  trend: {
+    id: 'trend',
+    name: '趋势轮动 · 2~4 周',
+    shortName: '趋势轮动',
+    description: '只配趋势向上的基金、跌破趋势才退出；双周/月度调仓，现金防守（可复现）',
+    navDays: 120,
+    temperature: 0,
+    maxTokens: 1200,
+    systemPrompt: TREND_SYSTEM_PROMPT,
+    buildUserPrompt: (meta, funds) => buildTrendUserPrompt(meta, funds)
+  },
+  longhold: {
+    id: 'longhold',
+    name: '长期修复 · 回本计划',
+    shortName: '长期修复',
+    description: '按质地分类 + 按月分批摊薄 + 认错条件；面向 6~12 个月的长持修复',
+    navDays: 1260,
+    temperature: 0.2,
+    maxTokens: 2600,
+    systemPrompt: LONGHOLD_SYSTEM_PROMPT,
+    buildUserPrompt: (meta, funds, a) => buildLongHoldUserPrompt(meta, funds, a)
+  }
+}
+
+const PLAN_STYLE_ORDER: PlanStyleId[] = ['trend', 'longhold']
+
+export const PLAN_STYLE_LIST: PlanStyleInfo[] = PLAN_STYLE_ORDER.map((id) => {
+  const s = PLAN_STYLES[id]
+  return { id: s.id, name: s.name, shortName: s.shortName, description: s.description }
+})
+
+export const DEFAULT_PLAN_STYLE: PlanStyleId = 'trend'
+
+export function isPlanStyleId(v: unknown): v is PlanStyleId {
+  return typeof v === 'string' && Object.prototype.hasOwnProperty.call(PLAN_STYLES, v)
+}
+
+export function planStyleName(id: string): string {
+  return isPlanStyleId(id) ? PLAN_STYLES[id].name : PLAN_STYLES.trend.name
+}
+
+const DEFAULT_HORIZON_MONTHS = 12
+const DEFAULT_TARGET_RETURN_PCT = 0
+const DEFAULT_MAX_DRAWDOWN_PCT = 25
+
+function numOr(v: unknown, def: number, min: number, max: number): number {
+  const n = Number(v)
+  if (!Number.isFinite(n)) return def
+  return Math.min(max, Math.max(min, n))
+}
+
+/** 归一化用户输入（缺失/越界一律回退默认值，避免脏参数进提示词） */
+export function resolvePlanAssumptions(input: PlanInput, capital: CapitalSummary): PlanAssumptions {
+  const spent = capital.investedCost
+  const currentPnlPct =
+    spent > 0 && capital.floatingPnl !== null ? (capital.floatingPnl / spent) * 100 : null
+  const availableCash =
+    input.availableCash !== null && input.availableCash !== undefined
+      ? Math.max(0, Number(input.availableCash) || 0)
+      : capital.spareCash
+  return {
+    horizonMonths: Math.round(numOr(input.horizonMonths, DEFAULT_HORIZON_MONTHS, 1, 36)),
+    targetReturnPct: numOr(input.targetReturnPct, DEFAULT_TARGET_RETURN_PCT, -100, 200),
+    maxDrawdownPct: numOr(input.maxDrawdownPct, DEFAULT_MAX_DRAWDOWN_PCT, 0, 90),
+    allowSwitch: input.allowSwitch !== false,
+    availableCash,
+    monthlyAddAmount:
+      input.monthlyAddAmount === null || input.monthlyAddAmount === undefined
+        ? null
+        : Math.max(0, Number(input.monthlyAddAmount) || 0),
+    currentPnlPct
+  }
+}
+
+function monthLabel(tradeDate: string, offset: number): string {
+  const d = new Date(`${tradeDate}T00:00:00Z`)
+  if (Number.isNaN(d.getTime())) return tradeDate
+  d.setUTCMonth(d.getUTCMonth() + offset)
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`
+}
+
 /** 生成并持久化一条组合配置建议（真实调用 LLM） */
 export async function generatePortfolioPlan(
   pool: Pool,
   aiFundPool: Pool,
-  userId: number
+  userId: number,
+  input: PlanInput = {}
 ): Promise<PortfolioPlan> {
+  const style = isPlanStyleId(input.style) ? PLAN_STYLES[input.style] : PLAN_STYLES.trend
   const [fundCards, positions, capital, trades] = await Promise.all([
     listFunds(pool, userId),
     listPositions(pool, userId),
@@ -242,16 +559,26 @@ export async function generatePortfolioPlan(
   }
   if (universe.size === 0) throw new Error('没有可分析的基金（请先添加自选或录入持仓）')
 
+  const assumptions = resolvePlanAssumptions(input, capital)
   const totalCapital = capital.marketBudget > 0 ? capital.marketBudget : capital.marketValue
   const capitalBasis: 'budget' | 'marketValue' = capital.marketBudget > 0 ? 'budget' : 'marketValue'
 
   const posByFund = new Map(positions.map((p) => [p.fundCode, p]))
   const recentBuy7d = new Set<string>()
+  const firstBuyAt = new Map<string, number>()
   const now = Date.now()
   for (const t of trades) {
-    if (t.tradeType !== 'buy') continue
     const ts = new Date(t.tradeDate).getTime()
-    if (Number.isFinite(ts) && now - ts >= 0 && now - ts < 7 * 86400000) recentBuy7d.add(t.fundCode)
+    if (!Number.isFinite(ts)) continue
+    if (t.tradeType === 'buy') {
+      const prev = firstBuyAt.get(t.fundCode)
+      if (prev === undefined || ts < prev) firstBuyAt.set(t.fundCode, ts)
+      if (now - ts >= 0 && now - ts < 7 * 86400000) recentBuy7d.add(t.fundCode)
+    }
+  }
+  const holdingDaysOf = (code: string): number | null => {
+    const ts = firstBuyAt.get(code)
+    return ts === undefined ? null : Math.max(0, Math.round((now - ts) / 86400000))
   }
 
   const benchNav = await loadBenchmarkNav()
@@ -270,7 +597,7 @@ export async function generatePortfolioPlan(
   const fundData: FundPlanData[] = await Promise.all(
     [...universe.values()].map(async (f) => {
       const [nav, holdings, valuation] = await Promise.all([
-        navSeries(pool, f.code, 120),
+        navSeries(pool, f.code, style.navDays),
         latestHoldings(pool, f.code),
         loadIndexValuation(pool, f.name)
       ])
@@ -302,17 +629,25 @@ export async function generatePortfolioPlan(
       } catch {
         news = []
       }
-      const currentValue = posByFund.get(f.code)?.marketValue ?? 0
+      const pos = posByFund.get(f.code)
+      const currentValue = pos?.marketValue ?? 0
       return {
         code: f.code,
         name: f.name,
         ret5: navRet(nav, 5),
         ret20: m.ret20,
         ret60: m.ret60,
+        ret250: m.ret250,
+        ret750: m.ret750,
+        annRet: m.annualizedReturn,
+        sharpe: m.sharpe,
         vol: m.annualizedVol,
         maxDD: m.maxDrawdown,
+        currentDD: m.currentDrawdown,
+        sampleDays: m.sampleDays,
         ma20Dev: smaDev(nav, 20),
         ma60Dev: smaDev(nav, 60),
+        ma120Dev: smaDev(nav, 120),
         excess20: excess(20),
         excess60: excess(60),
         pePctl: valuation?.pePercentile ?? null,
@@ -320,6 +655,9 @@ export async function generatePortfolioPlan(
         news,
         currentValue,
         currentPct: totalCapital > 0 ? (currentValue / totalCapital) * 100 : 0,
+        cost: pos?.avgCost ?? null,
+        pnlPct: pos?.pnlPct ?? null,
+        holdingDays: holdingDaysOf(f.code),
         recentBuy7d: recentBuy7d.has(f.code)
       }
     })
@@ -328,42 +666,62 @@ export async function generatePortfolioPlan(
   fundData.sort((a, b) => (b.ret20 ?? -999) - (a.ret20 ?? -999))
 
   const tradeDate = todayStr()
-  const userPrompt = buildUserPrompt(
-    {
-      date: tradeDate,
-      totalCapital,
-      capitalBasis,
-      marketValue: capital.marketValue,
-      spareCash: capital.spareCash,
-      bench: benchStats
-    },
-    fundData
-  )
+  const meta: PlanPromptMeta = {
+    date: tradeDate,
+    totalCapital,
+    capitalBasis,
+    marketValue: capital.marketValue,
+    investedCost: capital.investedCost,
+    spareCash: capital.spareCash,
+    currentPnlPct: assumptions.currentPnlPct,
+    bench: benchStats
+  }
+  const userPrompt = style.buildUserPrompt(meta, fundData, assumptions)
 
   let parsed: ParsedPortfolioPlan | null = null
   let lastRaw = ''
-  for (let attempt = 0; attempt < 2 && !parsed; attempt++) {
+  let missingCodes: string[] = []
+  // 最多两次调用：第一次正常生成；长期修复风格若漏掉持仓基金，第二次带着遗漏清单要求补全
+  // （漏掉的持仓不能被当成“目标 0 = 清仓”，否则会把用户仓位误清）。
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const retryHint =
+      attempt === 0
+        ? ''
+        : missingCodes.length > 0
+          ? `\n注意：上一次输出遗漏了以下持仓基金：${missingCodes.join('、')}，必须在 allocations 中补齐 category 与 weightPct；只输出一个严格合法的 JSON 对象。`
+          : '\n注意：只输出一个严格合法的 JSON 对象。'
     const raw = await chatComplete(
       [
-        { role: 'system', content: SYSTEM_PROMPT },
-        {
-          role: 'user',
-          content:
-            attempt === 0 ? userPrompt : `${userPrompt}\n注意：只输出一个严格合法的 JSON 对象。`
-        }
+        { role: 'system', content: style.systemPrompt },
+        { role: 'user', content: `${userPrompt}${retryHint}` }
       ],
-      { temperature: 0, maxTokens: 1200 }
+      { temperature: style.temperature, maxTokens: style.maxTokens }
     )
     lastRaw = raw
     parsed = parsePortfolioPlan(
       raw,
       fundData.map((f) => f.code)
     )
+    if (!parsed) continue
+    if (style.id === 'longhold') {
+      const missing = [...heldCodes].filter((c) => parsed!.weights[c] === undefined)
+      if (missing.length > 0) {
+        missingCodes = missing
+        parsed = null
+        continue
+      }
+    }
+    break
   }
   if (!parsed) {
-    throw new Error(`AI 组合配置解析失败: ${lastRaw.slice(0, 200)}`)
+    throw new Error(
+      missingCodes.length > 0
+        ? `AI 方案未覆盖持仓基金（${missingCodes.join('、')}），请重新生成`
+        : `AI 组合配置解析失败: ${lastRaw.slice(0, 200)}`
+    )
   }
 
+  const positionByCode = new Map(fundData.map((f) => [f.code, f]))
   const items: PortfolioPlanItem[] = fundData
     .map((f) => {
       const targetPct = parsed!.weights[f.code] ?? 0
@@ -376,6 +734,9 @@ export async function generatePortfolioPlan(
         action === 'sell' && f.recentBuy7d
           ? '该基金近7天有买入，立即卖出会收1.5%赎回费；非止损/重大利空建议满7天后再卖'
           : null
+      let category = parsed!.categories[f.code]?.category ?? null
+      // 用户不允许换仓时把 switch 降级为减仓，避免提示词层面漏掉
+      if (category === 'switch' && !assumptions.allowSwitch) category = 'trim'
       return {
         code: f.code,
         name: f.name,
@@ -385,7 +746,12 @@ export async function generatePortfolioPlan(
         currentPct: +f.currentPct.toFixed(2),
         deltaAmount: +deltaAmount.toFixed(2),
         action,
-        feeWarning
+        feeWarning,
+        category,
+        reason: parsed!.categories[f.code]?.reason ?? null,
+        cost: f.cost,
+        pnlPct: f.pnlPct,
+        holdingDays: f.holdingDays
       }
     })
     // 只展示需要关注的行（有目标配置或有当前持仓）；纯 0/0 的基金不占屏
@@ -394,24 +760,43 @@ export async function generatePortfolioPlan(
 
   const cashAmount = (parsed.cashPct / 100) * totalCapital
   const topTargets = items.filter((x) => x.targetPct > 0)
+  const tranches: PlanTranche[] =
+    style.id === 'longhold'
+      ? parsed.tranches.map((t) => ({
+          month: monthLabel(tradeDate, t.month),
+          amount: t.amount,
+          allocations: t.allocations.filter((a) => positionByCode.has(a.code))
+        }))
+      : []
+
   const summary =
-    `目标现金 ${parsed.cashPct.toFixed(1)}%` +
-    (topTargets.length > 0
-      ? `；配置 ${topTargets.map((x) => `${x.code} ${x.targetPct.toFixed(0)}%`).join(' / ')}`
-      : '；暂不配置基金') +
-    `。建议双周/月度调仓执行，避免日频买卖产生 1.5% 短期赎回费。`
+    style.id === 'longhold'
+      ? `目标现金 ${parsed.cashPct.toFixed(1)}%；期限 ${assumptions.horizonMonths} 个月；` +
+        `${countCategories(items)}。按分批计划执行，触发认错条件时停止摊薄。`
+      : `目标现金 ${parsed.cashPct.toFixed(1)}%` +
+        (topTargets.length > 0
+          ? `；配置 ${topTargets.map((x) => `${x.code} ${x.targetPct.toFixed(0)}%`).join(' / ')}`
+          : '；暂不配置基金') +
+        `。建议双周/月度调仓执行，避免日频买卖产生 1.5% 短期赎回费。`
 
   const plan: PortfolioPlan = {
     id: null,
     tradeDate,
     createdAt: new Date().toISOString(),
     model: loadConfig().deepseek.model,
+    style: style.id,
+    styleName: style.name,
+    horizonMonths: style.id === 'longhold' ? assumptions.horizonMonths : null,
+    assumptions: style.id === 'longhold' ? assumptions : null,
     totalCapital: +totalCapital.toFixed(2),
     capitalBasis,
     cashPct: parsed.cashPct,
     cashAmount: +cashAmount.toFixed(2),
     currentCash: +(capital.spareCash ?? 0).toFixed(2),
     items,
+    tranches,
+    riskRules: parsed.riskRules,
+    scenario: parsed.scenario,
     marketView: parsed.marketView,
     reason: parsed.reason,
     summary
@@ -425,7 +810,26 @@ export async function generatePortfolioPlan(
   return plan
 }
 
-/** 读取最新一条已保存的组合建议（无则返回 null） */
+const CATEGORY_LABEL: Record<PlanCategory, string> = {
+  keep: '保留',
+  dip: '分批摊薄',
+  switch: '换仓',
+  trim: '减仓'
+}
+
+function countCategories(items: PortfolioPlanItem[]): string {
+  const counts = new Map<PlanCategory, number>()
+  for (const it of items) {
+    if (!it.category) continue
+    counts.set(it.category, (counts.get(it.category) ?? 0) + 1)
+  }
+  const parts = (Object.keys(CATEGORY_LABEL) as PlanCategory[])
+    .filter((c) => counts.has(c))
+    .map((c) => `${CATEGORY_LABEL[c]} ${counts.get(c)} 只`)
+  return parts.length > 0 ? parts.join(' / ') : '未给出分类'
+}
+
+/** 读取最新一条已保存的组合建议（无则返回 null）；旧版本记录补默认风格字段 */
 export async function getLatestPortfolioPlan(
   pool: Pool,
   userId: number
@@ -437,9 +841,27 @@ export async function getLatestPortfolioPlan(
   )
   const row = r.rows[0]
   if (!row) return null
+  const p = row.plan
   return {
-    ...row.plan,
+    ...p,
     id: row.id,
-    createdAt: row.created_at.toISOString()
+    createdAt: row.created_at.toISOString(),
+    style: isPlanStyleId(p.style) ? p.style : 'trend',
+    styleName: p.styleName ?? planStyleName(p.style),
+    horizonMonths: p.horizonMonths ?? null,
+    assumptions: p.assumptions ?? null,
+    tranches: Array.isArray(p.tranches) ? p.tranches : [],
+    riskRules: Array.isArray(p.riskRules) ? p.riskRules : [],
+    scenario: p.scenario ?? null,
+    items: Array.isArray(p.items)
+      ? p.items.map((it) => ({
+          ...it,
+          category: it.category ?? null,
+          reason: it.reason ?? null,
+          cost: it.cost ?? null,
+          pnlPct: it.pnlPct ?? null,
+          holdingDays: it.holdingDays ?? null
+        }))
+      : []
   }
 }
