@@ -15,6 +15,7 @@ import {
   NFormItem,
   NAlert,
   NProgress,
+  NSwitch,
   NTabs,
   NTabPane,
   NPagination,
@@ -33,8 +34,19 @@ const tradePage = ref(1)
 const profile = ref<FundProfile>({ buyFeePct: 0, sellFeePct: 0, marketBudget: 0 })
 /** 组合视角（跨基金重仓股重叠/集中度/相关性）；由 main/portfolio/portfolio.ts 计算 */
 const portfolio = ref<PortfolioAnalysis | null>(null)
-/** AI 组合全局配置建议（全池统筹，未来2~4周目标权重） */
+/** AI 组合全局配置建议（全池统筹，风格化：趋势轮动 / 长期修复） */
 const portfolioPlan = ref<PortfolioPlan | null>(null)
+/** 组合建议风格列表（主进程注册表下发，UI 不硬编码） */
+const planStyles = ref<PlanStyleInfo[]>([])
+const planStyle = ref<'trend' | 'longhold'>('trend')
+/** 长期修复风格的生成参数（仅影响本次生成，随计划存 JSON） */
+const planHorizon = ref(12)
+const planTargetReturn = ref(0)
+const planMaxDrawdown = ref(25)
+const planMonthlyAdd = ref<number | null>(null)
+const planAllowSwitch = ref(true)
+/** 本次可用资金覆盖（null = 使用「计划投入 − 已投入本金」的剩余闲钱） */
+const planAvailableCash = ref<number | null>(null)
 const planLoading = ref(false)
 /** 资金计划与闲钱（main/position/position.ts computeCapitalSummary） */
 const capital = ref<CapitalSummary | null>(null)
@@ -86,14 +98,15 @@ async function load(): Promise<void> {
   loading.value = true
   try {
     // 互不依赖的接口并行请求（原实现 7 次串行 IPC，切页面等待明显）
-    const [posList, prof, cap, funds, targets, analysis, plan] = await Promise.all([
+    const [posList, prof, cap, funds, targets, analysis, plan, styles] = await Promise.all([
       window.api.positionList(),
       window.api.positionProfile(),
       window.api.positionCapital(),
       window.api.fundsList(),
       window.api.positionTargets(),
       window.api.portfolioAnalysis(),
-      window.api.portfolioGetPlan()
+      window.api.portfolioGetPlan(),
+      window.api.portfolioPlanStyles()
     ])
     positions.value = posList
     profile.value = prof
@@ -117,6 +130,9 @@ async function load(): Promise<void> {
     tradesByFund.value = Object.fromEntries(posList.map((p, i) => [p.fundCode, details[i].trades]))
     portfolio.value = analysis
     portfolioPlan.value = plan
+    planStyles.value = styles
+    // 默认停留在上次生成所用的风格，避免看完长期计划后再点生成变回趋势
+    planStyle.value = plan?.style ?? 'trend'
   } catch (e) {
     message.error(`加载持仓失败: ${(e as Error).message}`)
   } finally {
@@ -256,7 +272,20 @@ async function removeTrade(id: number): Promise<void> {
 async function generatePlan(): Promise<void> {
   planLoading.value = true
   try {
-    portfolioPlan.value = await window.api.portfolioGeneratePlan()
+    portfolioPlan.value = await window.api.portfolioGeneratePlan(
+      planStyle.value === 'longhold'
+        ? {
+            style: 'longhold',
+            availableCash: planAvailableCash.value,
+            horizonMonths: planHorizon.value,
+            targetReturnPct: planTargetReturn.value,
+            maxDrawdownPct: planMaxDrawdown.value,
+            monthlyAddAmount: planMonthlyAdd.value,
+            allowSwitch: planAllowSwitch.value
+          }
+        : { style: 'trend' }
+    )
+    planStyle.value = portfolioPlan.value.style
     message.success('AI 组合配置建议已生成')
   } catch (e) {
     message.error(`生成组合建议失败: ${(e as Error).message}`)
@@ -277,6 +306,50 @@ function planActionClass(a: PortfolioPlanItem['action']): string {
 const planFeeWarnings = computed(() =>
   (portfolioPlan.value?.items ?? []).filter((x) => x.feeWarning)
 )
+
+/** 当前组合浮动收益率 %（已投入本金为 0 时为 null） */
+const currentPnlPct = computed(() => {
+  const c = capital.value
+  if (!c || c.investedCost <= 0 || c.floatingPnl === null) return null
+  return (c.floatingPnl / c.investedCost) * 100
+})
+
+const CATEGORY_TEXT: Record<PlanCategory, string> = {
+  keep: '保留',
+  dip: '分批摊薄',
+  switch: '换仓',
+  trim: '减仓'
+}
+function categoryText(c: PlanCategory | null): string {
+  return c ? CATEGORY_TEXT[c] : '--'
+}
+function categoryTagType(
+  c: PlanCategory | null
+): 'success' | 'info' | 'warning' | 'error' | 'default' {
+  if (c === 'keep') return 'success'
+  if (c === 'dip') return 'info'
+  if (c === 'switch') return 'warning'
+  if (c === 'trim') return 'error'
+  return 'default'
+}
+
+/** 分批计划里代码 → 名称（模型只给代码，展示要人看得懂） */
+const planFundNames = computed(() => {
+  const map = new Map<string, string>()
+  for (const it of portfolioPlan.value?.items ?? []) map.set(it.code, it.name)
+  return map
+})
+function planFundName(code: string): string {
+  return planFundNames.value.get(code) ?? code
+}
+
+const planStyleOptions = computed(() =>
+  planStyles.value.map((s) => ({ label: s.name, value: s.id }))
+)
+const planStyleHint = computed(
+  () => planStyles.value.find((s) => s.id === planStyle.value)?.description ?? ''
+)
+const horizonOptions = [6, 12, 24, 36].map((m) => ({ label: `${m} 个月`, value: m }))
 
 async function saveProfile(): Promise<void> {
   try {
@@ -524,10 +597,101 @@ onMounted(load)
               {{ portfolioPlan ? '重新生成（调用 AI）' : '生成 AI 组合建议' }}
             </n-button>
           </template>
+
+          <div class="plan-style-row">
+            <span class="plan-label">建议风格</span>
+            <n-select
+              v-model:value="planStyle"
+              :options="planStyleOptions"
+              size="small"
+              style="width: 220px"
+            />
+            <span class="muted-line">{{ planStyleHint }}</span>
+          </div>
+
+          <div v-if="planStyle === 'longhold'" class="plan-inputs">
+            <div class="plan-input-grid">
+              <label class="plan-input-item">
+                <span>可长拿期限</span>
+                <n-select
+                  v-model:value="planHorizon"
+                  size="small"
+                  :options="horizonOptions"
+                  style="width: 110px"
+                />
+              </label>
+              <label class="plan-input-item">
+                <span>目标收益率 %</span>
+                <n-input-number
+                  v-model:value="planTargetReturn"
+                  size="small"
+                  :min="-100"
+                  :max="200"
+                  :step="1"
+                  style="width: 110px"
+                />
+              </label>
+              <label class="plan-input-item">
+                <span>可承受最大回撤 %</span>
+                <n-input-number
+                  v-model:value="planMaxDrawdown"
+                  size="small"
+                  :min="0"
+                  :max="90"
+                  :step="1"
+                  style="width: 110px"
+                />
+              </label>
+              <label class="plan-input-item">
+                <span>每月可追加</span>
+                <n-input-number
+                  v-model:value="planMonthlyAdd"
+                  size="small"
+                  :min="0"
+                  :show-button="false"
+                  placeholder="留空=均摊"
+                  style="width: 130px"
+                />
+              </label>
+              <label class="plan-input-item">
+                <span>本次可用资金</span>
+                <n-input-number
+                  v-model:value="planAvailableCash"
+                  size="small"
+                  :min="0"
+                  :show-button="false"
+                  :placeholder="
+                    capital && capital.spareCash !== null ? String(capital.spareCash) : '未设置'
+                  "
+                  style="width: 130px"
+                />
+              </label>
+              <label class="plan-input-item">
+                <span>允许换仓</span>
+                <n-switch v-model:value="planAllowSwitch" size="small" />
+              </label>
+            </div>
+            <p class="plan-auto-line">
+              自动识别（来自持仓台账）：
+              <template v-if="capital">
+                已投入 {{ fmtMoney(capital.investedCost) }} 元 · 当前市值
+                {{ fmtMoney(capital.marketValue) }} 元 · 浮动收益
+                <span :class="pctClass(currentPnlPct)">{{ fmtPctPlain(currentPnlPct) }}</span>
+                · 剩余闲钱
+                {{
+                  capital.spareCash === null
+                    ? '未设置计划投入'
+                    : fmtMoney(capital.spareCash) + ' 元'
+                }}
+              </template>
+              <template v-else>暂无持仓台账</template>
+            </p>
+          </div>
+
           <template v-if="portfolioPlan">
             <div class="plan-meta">
-              生成时间 {{ fmtTime(portfolioPlan.createdAt) }} · 资金口径
-              {{ fmtMoney(portfolioPlan.totalCapital) }} 元（{{
+              {{ portfolioPlan.styleName }} · 生成时间 {{ fmtTime(portfolioPlan.createdAt) }} ·
+              资金口径 {{ fmtMoney(portfolioPlan.totalCapital) }} 元（{{
                 portfolioPlan.capitalBasis === 'budget' ? '计划投入' : '当前市值'
               }}） · 目标现金 {{ fmtPctPlain(portfolioPlan.cashPct) }}（{{
                 fmtMoney(portfolioPlan.cashAmount)
@@ -549,10 +713,12 @@ onMounted(load)
               <thead>
                 <tr>
                   <th>基金</th>
-                  <th>目标占比</th>
                   <th>当前占比</th>
-                  <th>目标金额</th>
+                  <th>目标占比</th>
+                  <th v-if="portfolioPlan.style === 'trend'">目标金额</th>
                   <th>差额</th>
+                  <th v-if="portfolioPlan.style === 'longhold'">盈亏</th>
+                  <th v-if="portfolioPlan.style === 'longhold'">分类</th>
                   <th>建议</th>
                 </tr>
               </thead>
@@ -561,12 +727,21 @@ onMounted(load)
                   <td class="fund-cell">
                     <div class="fund-name">{{ it.name }}</div>
                     <div class="fund-code">{{ it.code }}</div>
+                    <div v-if="it.reason" class="plan-item-reason">{{ it.reason }}</div>
                   </td>
-                  <td>{{ fmtPctPlain(it.targetPct) }}</td>
                   <td>{{ fmtPctPlain(it.currentPct) }}</td>
-                  <td>{{ fmtMoney(it.targetAmount) }}</td>
+                  <td>{{ fmtPctPlain(it.targetPct) }}</td>
+                  <td v-if="portfolioPlan.style === 'trend'">{{ fmtMoney(it.targetAmount) }}</td>
                   <td :class="pctClass(it.deltaAmount)">
                     {{ it.deltaAmount >= 0 ? '+' : '' }}{{ fmtMoney(it.deltaAmount) }}
+                  </td>
+                  <td v-if="portfolioPlan.style === 'longhold'" :class="pctClass(it.pnlPct)">
+                    {{ fmtPctPlain(it.pnlPct) }}
+                  </td>
+                  <td v-if="portfolioPlan.style === 'longhold'">
+                    <n-tag size="small" :type="categoryTagType(it.category)" :bordered="false">
+                      {{ categoryText(it.category) }}
+                    </n-tag>
                   </td>
                   <td>
                     <span class="plan-action" :class="planActionClass(it.action)">{{
@@ -578,14 +753,63 @@ onMounted(load)
               </tbody>
             </n-table>
             <p class="plan-summary">{{ portfolioPlan.summary }}</p>
+
+            <template v-if="portfolioPlan.tranches.length > 0">
+              <h4 class="plan-section-title">分批执行计划</h4>
+              <n-table size="small" :bordered="false">
+                <thead>
+                  <tr>
+                    <th>月份</th>
+                    <th>计划投入</th>
+                    <th>分配</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="t in portfolioPlan.tranches" :key="t.month">
+                    <td>{{ t.month }}</td>
+                    <td>{{ fmtMoney(t.amount) }} 元</td>
+                    <td class="plan-tranche-alloc">
+                      <span v-for="a in t.allocations" :key="a.code">
+                        {{ planFundName(a.code) }} {{ fmtMoney(a.amount) }}
+                      </span>
+                    </td>
+                  </tr>
+                </tbody>
+              </n-table>
+            </template>
+
+            <template v-if="portfolioPlan.scenario">
+              <h4 class="plan-section-title">情景</h4>
+              <p class="plan-scenario">
+                <strong>基准：</strong>{{ portfolioPlan.scenario.base || '--' }}
+              </p>
+              <p class="plan-scenario">
+                <strong>悲观：</strong>{{ portfolioPlan.scenario.bear || '--' }}
+              </p>
+            </template>
+
+            <template v-if="portfolioPlan.riskRules.length > 0">
+              <h4 class="plan-section-title">认错与退出条件</h4>
+              <ul class="plan-risk-rules">
+                <li v-for="(r, i) in portfolioPlan.riskRules" :key="i">{{ r }}</li>
+              </ul>
+            </template>
+
             <p class="muted-line">
-              建议按双周/月度节奏执行；不要每天跟着逐基金建议频繁改仓，除非触发止损 / 跌破 20 日线 /
-              重大利空。
+              <template v-if="portfolioPlan.style === 'longhold'">
+                按分批计划按月执行；触发认错条件时停止摊薄并减仓。AI
+                建议不构成投资建议，也不保证回本。
+              </template>
+              <template v-else>
+                建议按双周/月度节奏执行；不要每天跟着逐基金建议频繁改仓，除非触发止损 / 跌破 20 日线
+                / 重大利空。
+              </template>
             </p>
           </template>
           <p v-else class="muted-line">
-            让 AI 一次性看全部自选基金的趋势、估值、新闻与当前持仓，给出未来 2~4
-            周的全局目标权重（含现金，考虑 7 天内 1.5% 赎回费）。点击右上角「生成 AI 组合建议」。
+            让 AI 一次性看全部自选基金的趋势、估值、新闻与当前持仓，按所选风格给出组合层面的配置：
+            「趋势轮动」给未来 2~4 周目标权重；「长期修复」按质地区分并给 6~12 个月的分批摊薄计划。
+            点击右上角「生成 AI 组合建议」。
           </p>
         </n-card>
       </n-tab-pane>
@@ -1189,6 +1413,85 @@ onMounted(load)
   font-size: 11px;
   line-height: 1.5;
   color: #d97706;
+}
+
+/* ---------- 组合建议：风格与生成参数 ---------- */
+
+.plan-style-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.plan-label {
+  font-size: 13px;
+  color: var(--text-color-2);
+}
+
+.plan-inputs {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-color-soft, rgba(128, 128, 128, 0.06));
+}
+
+.plan-input-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+}
+
+.plan-input-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-color-2);
+}
+
+.plan-auto-line {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-color-3);
+}
+
+.plan-item-reason {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-color-3);
+  max-width: 320px;
+}
+
+.plan-section-title {
+  margin: 16px 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.plan-tranche-alloc {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 12px;
+}
+
+.plan-scenario {
+  margin: 2px 0;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text-color-2);
+}
+
+.plan-risk-rules {
+  margin: 4px 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text-color-2);
 }
 
 .portfolio-hint {

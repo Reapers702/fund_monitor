@@ -90,9 +90,23 @@ describe('computeFundMetrics（汇总）', () => {
     const m = computeFundMetrics(rising(10))
     expect(m.ret20).toBeNull() // 不足 21 点
     expect(m.ret60).toBeNull()
+    expect(m.ret250).toBeNull()
+    expect(m.ret750).toBeNull()
     expect(m.ma20).toBeNull()
     expect(m.aboveMa20).toBeNull()
     expect(m.periodReturn).not.toBeNull()
+  })
+
+  it('长序列：近1年/近3年窗口按尾部取值', () => {
+    const start = Date.UTC(2020, 0, 1)
+    const long: NavLike[] = Array.from({ length: 751 }, (_, i) => ({
+      date: new Date(start + i * 86400000).toISOString().slice(0, 10),
+      nav: +(1 + i * 0.01).toFixed(4)
+    }))
+    const m = computeFundMetrics(long)
+    // 最新 8.5；250 日前 6.0；750 日前 1.0
+    expect(m.ret250).toBeCloseTo(41.67, 1)
+    expect(m.ret750).toBeCloseTo(750, 2)
   })
 
   it('忽略非正净值与乱序输入', () => {
@@ -132,12 +146,18 @@ describe('computeRelativeStrength（相对基准超额）', () => {
   })
 
   it('无重叠日期返回 null', () => {
-    const far: NavLike[] = [{ date: '2025-01-01', nav: 1 }, { date: '2025-01-02', nav: 1.1 }]
+    const far: NavLike[] = [
+      { date: '2025-01-01', nav: 1 },
+      { date: '2025-01-02', nav: 1.1 }
+    ]
     expect(computeRelativeStrength(fund, far, [3])).toBeNull()
   })
 
   it('指标块包含夏普与超额文字', () => {
-    const text = formatMetricsBlock(computeFundMetrics(rising(61)), computeRelativeStrength(fund, bench, [6]))
+    const text = formatMetricsBlock(
+      computeFundMetrics(rising(61)),
+      computeRelativeStrength(fund, bench, [6])
+    )
     expect(text).toContain('夏普')
     expect(text).toContain('超额')
     expect(text).toContain('沪深300')

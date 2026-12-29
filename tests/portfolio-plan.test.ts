@@ -41,5 +41,85 @@ describe('parsePortfolioPlan', () => {
     const p = parsePortfolioPlan('{"cashPct":0,"allocations":[]}', CODES)
     expect(p!.cashPct).toBe(100)
     expect(p!.weights).toEqual({})
+    expect(p!.categories).toEqual({})
+    expect(p!.tranches).toEqual([])
+    expect(p!.riskRules).toEqual([])
+    expect(p!.scenario).toBeNull()
+  })
+})
+
+describe('parsePortfolioPlan（长期修复风格）', () => {
+  const CODES2 = ['012414', '012857']
+
+  it('解析分类/分批/认错条件/情景，并归一化权重', () => {
+    const p = parsePortfolioPlan(
+      JSON.stringify({
+        cashPct: 40,
+        allocations: [
+          { code: '012414', weightPct: 30, category: 'dip', reason: '回撤深、长期年化尚可' },
+          { code: '012857', weightPct: 30, category: 'keep', reason: '长期稳健' }
+        ],
+        tranches: [
+          {
+            month: 1,
+            amount: 5000,
+            allocations: [
+              { code: '012414', amount: 3000 },
+              { code: '012857', amount: 2000 }
+            ]
+          },
+          { month: 2, allocations: [{ code: '012414', amount: 4000 }] }
+        ],
+        riskRules: ['连续两季跑输基准即停止摊薄', '跌破120日线且20日未修复'],
+        scenario: { base: '一年内修复大部分浮亏', bear: '继续下跌则提高现金' },
+        marketView: '震荡筑底',
+        reason: '质地分化'
+      }),
+      CODES2
+    )
+    expect(p).not.toBeNull()
+    expect(p!.cashPct).toBe(40)
+    expect(p!.weights).toEqual({ '012414': 30, '012857': 30 })
+    expect(p!.categories['012414']).toEqual({ category: 'dip', reason: '回撤深、长期年化尚可' })
+    expect(p!.categories['012857']!.category).toBe('keep')
+    expect(p!.tranches).toHaveLength(2)
+    expect(p!.tranches[0].amount).toBe(5000)
+    // 第二个月没给 amount：用分配明细合计兜底
+    expect(p!.tranches[1].amount).toBe(4000)
+    expect(p!.riskRules).toHaveLength(2)
+    expect(p!.scenario!.base).toContain('修复')
+  })
+
+  it('非法分类回退 null、未知代码/非法月份/非正金额被丢弃', () => {
+    const p = parsePortfolioPlan(
+      JSON.stringify({
+        cashPct: 50,
+        allocations: [
+          { code: '012414', weightPct: 50, category: 'hold', reason: 'x' },
+          { code: '999999', weightPct: 30, category: 'dip' }
+        ],
+        tranches: [
+          { month: 0, amount: 1000 },
+          { month: 99, amount: 1000 },
+          { month: 3, amount: 0, allocations: [{ code: '999999', amount: 1000 }] }
+        ]
+      }),
+      CODES2
+    )
+    expect(p).not.toBeNull()
+    expect(p!.weights['999999']).toBeUndefined()
+    expect(p!.categories['012414']).toEqual({ category: null, reason: 'x' })
+    expect(p!.tranches).toEqual([])
+  })
+
+  it('分批计划最多保留 12 期，按月份升序', () => {
+    const tranches = Array.from({ length: 15 }, (_, i) => ({ month: 15 - i, amount: 1000 }))
+    const p = parsePortfolioPlan(
+      JSON.stringify({ cashPct: 100, allocations: [], tranches }),
+      CODES2
+    )
+    expect(p!.tranches).toHaveLength(12)
+    expect(p!.tranches[0].month).toBe(1)
+    expect(p!.tranches[11].month).toBe(12)
   })
 })
